@@ -659,7 +659,15 @@ hook 自己出錯時一律放行(不會因為外掛壞掉害你不能工作),並
 
 這一節裡要你自己執行的 `adf` 指令,都用完整路徑的寫法(見第 4 節最後「`adf` 在哪裡」)。
 
-**更新**:`claude plugin update agent-dev-flow@agent-dev-flow --scope project`,然後重開對話。從本機資料夾加進來的(第 4 節第 1 步用的是下載到的資料夾)不用跑這個指令:把那個資料夾更新到新版(例如 `git pull`),改動下次開對話就生效。
+**更新**:在專案目錄照順序跑這兩道,然後重開對話:
+
+```
+claude plugin marketplace update agent-dev-flow
+claude plugin update agent-dev-flow@agent-dev-flow --scope project
+```
+
+第一道是讓你的電腦知道有新版。只跑第二道會顯示「already at the latest version」,其實沒有更新。跑完用 `claude plugin list` 看版本。
+從本機資料夾加進來的(第 4 節第 1 步用的是下載到的資料夾)不用跑這個指令:把那個資料夾更新到新版(例如 `git pull`),改動下次開對話就生效。
 
 新版多了設定欄位時,在對話裡打 `/agent-dev-flow:setup`,它會用 `adf setup --merge --dry-run` 列出會補哪些欄位(現有的值都不動);你同意後,自己在終端機執行 `cd <你的專案> && python3 <外掛的資料夾>/bin/adf setup --merge`。只想更新 `CLAUDE.md` 的規則區塊與範本:請 agent 跑 `adf setup --refresh`。
 

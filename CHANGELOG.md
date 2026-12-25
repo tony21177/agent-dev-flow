@@ -2,7 +2,7 @@
 
 ## 0.1.1(2026-12-25)安全修正,已安裝的人請更新
 
-**裝了 0.1.0 的人要更新**:`claude plugin update agent-dev-flow@agent-dev-flow --scope project`,然後重開對話;從本機資料夾加進來的,把那個資料夾更新到這一版(例如 `git pull`)。設定檔不用改。
+**裝了 0.1.0 的人要更新**,兩道指令照順序跑,然後重開對話:`claude plugin marketplace update agent-dev-flow`,再 `claude plugin update agent-dev-flow@agent-dev-flow --scope project`。**少跑第一道會顯示「already at the latest version (0.1.0)」,其實沒有更新**(實測);從本機資料夾加進來的,把那個資料夾更新到這一版(例如 `git pull`)。設定檔不用改。
 
 修掉的洞(公開後由使用者回報):
 
