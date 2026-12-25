@@ -630,7 +630,7 @@ commit:2d184aa3361df720250b2734017aeb09f1a324db
 | 代號 | 擋什麼 | 對誰 | 什麼時候啟用 |
 |---|---|---|---|
 | H1 | 把金鑰類的檔加進 git;整包加檔(`git add -A`、`git add .`、`git commit -a`;`git add -A <目錄>` 也擋)。真的要整包加,由人在 Claude Code 以外的終端機自己做 | 全部 | 永遠 |
-| H2 | 子 agent 做 `git push`、建刪 tag、部署、讀金鑰類的檔、改設定 | 子 agent | 永遠 |
+| H2 | 子 agent 做 `git push`、建刪 tag、部署、改設定;子 agent 的指令指到金鑰類的檔(`protected.no_read`):不管是哪個指令,讀、複製、搬走、打包、`<` 重導向、`git show <版本>:<檔>` 都擋;`Read`、`Grep`、`Glob` 指名該檔也擋。`.env.example` 這類範例檔不算 | 子 agent | 永遠 |
 | H3 | 出題、審查、驗收、調研四個角色寫自己報告以外的檔,或跑會改 repo 的 git 指令 | 那四個角色 | 永遠 |
 | H4 | 主對話改產品程式:編輯工具,以及 Bash 裡會寫到 `product_paths` 的指令(重導向、`tee`、`sed -i`、`perl -pi`、`cp`、`mv`、`rm`、`install`、`ln`、`truncate`、`dd`、`touch`、`git checkout` / `git restore` 帶路徑、`git rm`、`git mv`)。看不出會改哪些檔的 `git apply`、`git stash pop`、`patch`,在專案裡一律擋 | 主對話 | 有 `product_paths` |
 | H5 | 直接跑部署指令(要走 `adf deploy`);`blocked_commands` 列的指令 | 依設定 | 有部署指令或自訂清單 |
@@ -1047,6 +1047,7 @@ adf run --expect-fail --cmd "sh .adf/mutate.sh" --name mutate
 | **手寫人工放行檔**(不經 `adf override`),或把用過的改回沒用過 | 擋不住;通過訊息會寫「人工放行」,`.adf/override.log` 對不上就是手寫的 |
 | **用 `python3 -c` 之類的指令改檔**,繞過 H4(主對話改產品程式)與 H11(改設定檔)。允許規則有整個直譯器時就走得通 | 見第 4 節的取捨;hook 擋的是順手,不是蓄意 |
 | **腳本檔的內容。** `sh x.sh`、`python3 x.py`、`node x.js` 裡面做了什麼(推送、改產品程式、讀金鑰檔),hook 只看得到「跑了這個檔」。同一類:別的語言裡再呼叫的指令、環境變數的值當指令、表裡沒列的包裝指令(`ssh`、`flock`、`watch`、`script -c` 等)、git 別名、把 `adf` 複製成別的檔名再跑、`Makefile` 與 `package.json` 用變數組出來的指令、`rsync` / `tar` / `unzip` 這類表裡沒列的寫檔工具、主對話用 `git reset --hard`、`git merge`、`git stash` 把產品程式換成別的版本 | 寫腳本檔本身會經過 hook(產品程式裡的由 H4 管,角色能寫的地方由 H3 管),但 `.adf/` 與專案外的暫存目錄誰都能寫。hook 擋的是順手,不是蓄意;重要的操作(推送、部署)另外用 Claude Code 自己的權限規則設成要詢問 |
+| **子 agent 沒有指名、卻讀到金鑰類的檔。** `grep -r KEY .`、`cat *`、`tar czf x.tgz .` 掃過整個目錄時會帶到 `.env`;`python3 -c` 或腳本檔裡開檔;`Grep` / `Glob` 用「什麼都配」的樣式。hook 只看得到指令裡有沒有寫出那個檔名 | 金鑰類的檔不要進 git(H1 管);真的不能被讀到的值不要放在 agent 跑得到的機器上。往外送的訊息另有 H9 比對內容 |
 | **0.1.0 的 `adf run` 後門**(已修):指令包成 `adf run --cmd "…"`、`sh -c`、`eval` 等就不檢查,`adf run deploy` 不看 gate 紀錄 | 0.1.1 起照樣查(見第 8 節「包起來的指令照樣查」);每一條會看指令的 hook 都有一組「直接下、包起來」的測試,新增 hook 沒補這組測試會失敗 |
 | **沒有畫面的專案,對外行為有變卻標「輕」**;**「不進流程」的小修改了使用者看得到的文字** | 程式看不出來;通過訊息各有一行「注意:」提醒,要人看 |
 | 設定檔被改鬆(拿掉 `heavy_paths`、清空 `gate.required`) | 擋不住,但通過訊息會寫「注意:這版改過設定檔」與改了哪些欄位 |

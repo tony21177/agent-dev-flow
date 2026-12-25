@@ -12,20 +12,26 @@
 - `rm -rf .claude`、`mv .claude …` 可以把設定檔與開關檔所在的目錄整個弄走(H11 之前只比對檔案本身)。
 - 指令名稱加引號(`"git" push`、`'adf' override x`)整道指令不檢查;`python3 -u <路徑>/adf …` 認不出是 `adf`;子 agent 用重導向讀金鑰類的檔(`cat < .env`)不擋。
 
+- 子 agent 可以把金鑰類的檔搬走再讀:`cp .env /tmp/z`、`mv`、`tar`、`git show HEAD:.env` 都不擋(之前只認 `cat`、`grep` 等十幾個會讀檔的指令);`Grep`、`Glob` 工具指名該檔也不擋。
+
 現在的做法:
 
 - hook 把包在裡面真正要跑的指令拿出來,用同一個人的身分走同一套檢查;`adf run <名稱>` 展開成設定檔的指令加上額外參數再查;包好幾層也一樣。看不出裡面要跑什麼(指令名稱是變數或另一道指令的輸出、包超過 8 層)就擋。
 - `adf run` 自己拒絕(不經 hook、人在終端機直接下也一樣):名稱是 `deploy` 或內容就是設定檔的部署指令 → 要用 `adf deploy`;裡面再呼叫 `adf confirm`、`adf override`、`adf setup --merge` / `--remove`、`adf deploy`、或再包一層 `adf run` → 不執行。`adf gate` 的必跑指令與第二意見的外部指令也套同一條。
 - H4(主對話不改產品程式)補上 `cp`、`mv`、`rm`、`install`、`ln`、`truncate`、`dd`、`touch`、`perl -pi`、`sed -i` 的各種寫法、`find -delete`、`git checkout` / `git restore` 帶路徑、`git rm`、`git mv`;看不出會改哪些檔的 `git apply`、`git stash pop`、`git stash apply`、`patch` 在專案裡一律擋,訊息說派 implementer。H3、H11 用同一份「這道指令會寫到哪裡」的判斷。
 
+- H2 不再維護「會讀檔的指令」清單:子 agent 的指令只要有一個字指到 `protected.no_read` 的檔(檔名本身、`@檔`、`x=檔`、`<版本>:檔`、`<` 的來源)就擋,不管是哪個指令。`Read`、`Grep`、`Glob` 指名該檔或用衝著它來的檔名樣式也擋。只用到檔名的 `echo`、`printf`、`ls`、`test` 不擋;設定檔的指令自己寫到的(例如 `--env-file=.env`)用 `adf run <名稱>` 跑不擋。
+
 行為有變、可能要留意的地方:
+
+- 子 agent 的 `cp .env.example .env`、`touch .env`、`git rm --cached .env` 現在會被 H2 擋(指令指到 `.env`)。這類事交給主對話或人做。
 
 - 主對話用 `git checkout -- <產品程式的檔>`、`git restore`、`git apply`、`git stash pop` 還原或套用改動會被 H4 擋(之前不擋)。要做就派 implementer,或由人在終端機做。
 - 唯讀角色的 `cp <專案裡的檔> <專案外>` 現在不擋了(之前把來源也當成被改的檔)。
 - `adf run` 裡再呼叫 `adf run` 現在直接拒絕(之前會兩層互等同一把鎖,卡到逾時)。
 - 設定檔的指令、`package.json` 的 script、`Makefile` 自己寫到的檔不算角色在改專案(例如測試指令先清掉輸出目錄),其餘規則照查。
 
-還是看不到的:腳本檔的內容(`sh x.sh`、`python3 x.py`)、別的語言裡再呼叫的指令、環境變數的值。寫在 README 第 12 節。
+還是看不到的:腳本檔的內容(`sh x.sh`、`python3 x.py`)、別的語言裡再呼叫的指令、環境變數的值;子 agent 沒指名卻掃到金鑰類的檔(`grep -r x .`)。寫在 README 第 12 節。
 
 其他:
 

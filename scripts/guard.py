@@ -41,7 +41,8 @@ ASK_HUMAN = "不要換寫法繞過;把這個代號和你當時要做的事回報
 H11_FILE = ("開關檔與設定檔只能由人改,檔案沒有被動到;" + ASK_HUMAN
             + "。回報時寫清楚要人改設定檔的哪個欄位、改成什麼值(例:\"hooks\": {\"H4\": false}),由人自己用編輯器改")
 NOT_RUN = ";這一整行指令都沒有執行(串在一起的其他指令也沒有)"
-READERS = ("cat", "head", "tail", "less", "more", "grep", "egrep", "rg", "source", ".", "awk", "sed", "strings", "xxd", "base64")
+NAMES_ONLY = ("echo", "printf", "ls", "test", "[", "[[", ":", "true")  # 只用到檔名、不會把內容帶出來的少數幾個指令
+GREPS = ("grep", "egrep", "fgrep", "rg", "ag", "ack")                  # 第一個不是選項的字是要找的字,不是檔案
 GIT_COPY_LOCAL = ("checkout", "restore", "reset", "clean", "switch")
 GIT_CHANGES = ("commit", "checkout", "switch", "reset", "stash", "restore", "merge", "rebase", "clean", "rm", "mv",
                "apply", "am", "cherry-pick", "revert", "pull", "add", "push")
@@ -108,6 +109,33 @@ def hits_product(ctx: Ctx, p: str, deep: int) -> bool:
     return False
 
 
+def is_secret(ctx: Ctx, path: str) -> bool:
+    return adf_config.match_globs(path, ctx.cfg.get("protected.no_read") or adf_config.SECRET_GLOBS)
+
+
+def names_secret(ctx: Ctx, word: str) -> bool:
+    """這個字是不是指到金鑰類的檔:檔名本身、@檔名、x=檔名、<版本>:檔名、主機:檔名。"""
+    cands = {word, word.lstrip("@")}
+    for sep in ("=", ":"):
+        if sep in word:
+            cands.add(word.split(sep, 1)[1])
+            cands.add(word.rsplit(sep, 1)[1])
+    return any(x and is_secret(ctx, os.path.normpath(x.lstrip("@"))) for x in cands)
+
+
+def secret_words(ctx: Ctx, c: Cmd) -> list[str]:
+    """這道指令裡指到金鑰類檔案的字(參數與 < 的來源)。不看是哪個指令:cp、tar、git show、沒看過的工具都一樣。"""
+    words = [t.text for op, t in c.redirs if op in ("<", "<>")]
+    if c.name not in NAMES_ONLY:
+        args = c.args()
+        if c.name in GREPS and not any(a in ("-e", "-f", "--regexp", "--file") or a.startswith(("--regexp=", "--file=")) for a in args):
+            k = next((i for i, a in enumerate(args) if not a.startswith("-")), None)
+            if k is not None:
+                args = args[:k] + args[k + 1:]
+        words += args
+    return [w for w in words if names_secret(ctx, w)]
+
+
 def h3_msg(ctx: Ctx) -> str:
     where = ctx.cfg.get(ROLE_DIR_KEY[ctx.role])
     return (f"{ROLE_ZH[ctx.role]}角色只能寫自己的報告({where}/"
@@ -132,13 +160,14 @@ class Scope:
     """走到哪一層:目前目錄、是不是在等待迴圈裡、是不是在 adf run 裡、哪些路徑是人寫在設定檔或專案腳本裡的。"""
 
     def __init__(self, cur: str, depth: int = 0, in_while: bool = False, in_run: bool = False, strict: bool = False,
-                 waive: frozenset = frozenset(), variables: dict | None = None):
+                 waive: frozenset = frozenset(), variables: dict | None = None, waive_words: frozenset = frozenset()):
         self.cur, self.depth, self.in_while, self.in_run, self.strict, self.waive = cur, depth, in_while, in_run, strict, waive
+        self.waive_words = waive_words  # 人寫在設定檔指令裡的字(例如 --env-file=.env)
         self.variables = dict(variables or {})
 
 
-def collect_touched(ctx: Ctx, text: str, cwd: str, depth: int = 0) -> set:
-    """這段字(含它包著的)會寫到哪些路徑;給「人寫在設定檔裡的指令」算豁免用,不做任何判斷。"""
+def collect_touched(ctx: Ctx, text: str, cwd: str, depth: int = 0, words: set | None = None) -> set:
+    """這段字(含它包著的)會寫到哪些路徑;給「人寫在設定檔裡的指令」算豁免用,不做任何判斷。words 順便收它用到的字。"""
     out: set = set()
     if depth > MAX_DEPTH:
         return out
@@ -148,9 +177,12 @@ def collect_touched(ctx: Ctx, text: str, cwd: str, depth: int = 0) -> set:
         if not c.argv:
             continue
         out.update(p for p, _ in touched_paths(c, cur))
+        if words is not None:
+            words.update(t.text for t in c.words)
+            words.update(t.text for _, t in c.redirs)
         try:
             for x in expansions(c, cur, ctx.project, ctx.cfg.data, variables, prev):
-                out |= collect_touched(ctx, x.text, x.cwd, depth + 1)
+                out |= collect_touched(ctx, x.text, x.cwd, depth + 1, words)
         except Unknown:
             pass
         if c.name == "cd":
@@ -250,10 +282,8 @@ def check_bash(ctx: Ctx, command: str, scope: Scope | None = None) -> None:
                 raise Block("H2", f"子 agent 不能部署;{TO_MAIN}")
             if deploy_pat and cmd_matches(c, deploy_pat):
                 raise Block("H2", f"子 agent 不能執行部署指令;{TO_MAIN}")
-            no_read = cfg.get("protected.no_read") or adf_config.SECRET_GLOBS
-            if (name in READERS and any(adf_config.match_globs(a, no_read) for a in positionals(args))) or \
-                    any(op == "<" and adf_config.match_globs(t.text, no_read) for op, t in c.redirs):
-                raise Block("H2", f"子 agent 不能讀金鑰類的檔(protected.no_read);{TO_MAIN}")
+            if any(w not in sc.waive_words for w in secret_words(ctx, c)):
+                raise Block("H2", f"子 agent 的指令不能指到金鑰類的檔(protected.no_read;讀、複製、搬走、打包、從 git 歷史取出都一樣);{TO_MAIN}")
             if any(adf_config.under_any(p, ctx.project, cfg.get("protected.subagent_no_edit") or []) for p, _ in touched):
                 raise Block("H2", f"子 agent 不能改這個檔(protected.subagent_no_edit);{TO_MAIN}")
 
@@ -298,10 +328,13 @@ def check_bash(ctx: Ctx, command: str, scope: Scope | None = None) -> None:
                 if b:
                     raise b
         for x in inner:
-            waive = sc.waive
+            waive, waive_words = sc.waive, sc.waive_words
             if x.trusted is not None:  # 人寫在設定檔或專案腳本裡的那一段,自己寫到的檔不算這個角色在改專案
-                waive = waive | frozenset(collect_touched(ctx, x.trusted, x.cwd))
-            check_bash(ctx, x.text, Scope(x.cwd, sc.depth + 1, in_while, sc.in_run or x.in_run, x.strict, waive, variables))
+                seen: set = set()
+                waive = waive | frozenset(collect_touched(ctx, x.trusted, x.cwd, 0, seen))
+                waive_words = waive_words | frozenset(seen)
+            check_bash(ctx, x.text, Scope(x.cwd, sc.depth + 1, in_while, sc.in_run or x.in_run, x.strict, waive, variables,
+                                          waive_words))
 
         if name == "cd":
             pos = positionals(args)
@@ -366,11 +399,25 @@ def check_edit(ctx: Ctx, tool: str, ti: dict) -> None:
                             + "/TEMPLATE.md 補上,真的不適用就寫一行「不適用:<章節名>(理由)」")
 
 
-def check_read(ctx: Ctx, ti: dict) -> None:
-    p = ti.get("file_path")
-    if ctx.is_sub and ctx.on["H2"] and isinstance(p, str) and \
-            adf_config.match_globs(p, ctx.cfg.get("protected.no_read") or adf_config.SECRET_GLOBS):
-        raise Block("H2", f"子 agent 不能讀金鑰類的檔(protected.no_read);{TO_MAIN}")
+def pattern_aims_at_secret(ctx: Ctx, pattern: str) -> bool:
+    """檔名樣式是不是衝著金鑰類的檔來的:配得到金鑰類的檔名、卻配不到一般的檔名(「*」「**/*」這種什麼都配的不算)。"""
+    import fnmatch
+    base = pattern.replace("\\", "/").rstrip("/").split("/")[-1]
+    if not base or any(fnmatch.fnmatch(n, base) for n in ("a.py", "README.md", "notes", "x.txt")):
+        return False
+    samples = [g.strip().split("/")[-1].replace("*", "x") for g in (ctx.cfg.get("protected.no_read") or adf_config.SECRET_GLOBS)]
+    return any(n and fnmatch.fnmatch(n, base) and is_secret(ctx, n) for n in samples)
+
+
+def check_read(ctx: Ctx, tool: str, ti: dict) -> None:
+    """Read 的檔案;Grep / Glob 指名的路徑或檔名樣式。"""
+    if not (ctx.is_sub and ctx.on["H2"]):
+        return
+    keys = {"Read": ("file_path",), "Grep": ("path", "glob"), "Glob": ("path", "pattern")}[tool]
+    for key in keys:
+        p = ti.get(key)
+        if isinstance(p, str) and p and (is_secret(ctx, p) or (key in ("glob", "pattern") and pattern_aims_at_secret(ctx, p))):
+            raise Block("H2", f"子 agent 不能讀金鑰類的檔(protected.no_read);{TO_MAIN}")
 
 
 def check_agent(ctx: Ctx, ti: dict) -> None:
@@ -464,8 +511,8 @@ def check(cfg: adf_config.Config, data: dict) -> None:
         check_bash(ctx, ti.get("command", ""))
     elif tool in EDIT_TOOLS:
         check_edit(ctx, tool, ti)
-    elif tool == "Read":
-        check_read(ctx, ti)
+    elif tool in ("Read", "Grep", "Glob"):
+        check_read(ctx, tool, ti)
     elif tool in AGENT_TOOLS:
         check_agent(ctx, ti)
     if ctx.on["H9"] and tool in (cfg.get("outbound_tools") or []):
