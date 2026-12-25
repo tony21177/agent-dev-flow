@@ -140,11 +140,13 @@ class Readme(unittest.TestCase):
 
     def test_terms_and_required_content(self):
         intro = self.s.split("\n## 2.")[0]
-        # 快速開始在最前面、10 行以內,安裝在前 20 行就看得到
+        # 先講為什麼要用,再來是快速開始(10 行以內);最上面有直接跳過去的連結,安裝在前 45 行看得到
         qtext = self.s.split("\n## 快速開始\n")[1].split("\n## ")[0]
         quick = [l for l in re.sub(r"(?s)```.*?```", "", qtext).splitlines() if l.strip()]  # 不算貼上的允許規則那一段
         self.assertLessEqual(len(quick), 10, quick)
-        self.assertIn("claude plugin install", "\n".join(self.s.splitlines()[:20]))
+        self.assertIn("(#快速開始)", "\n".join(self.s.splitlines()[:6]))
+        self.assertLess(self.s.index("\n## 為什麼要用\n"), self.s.index("\n## 快速開始\n"))
+        self.assertIn("claude plugin install", "\n".join(self.s.splitlines()[:45]))
         for bad in ("試裝", "來源專案", "那個專案"):  # 內部用語
             self.assertNotIn(bad, self.s, bad)
         for t in TERMS:
