@@ -235,7 +235,8 @@ class Links(unittest.TestCase):
         docs = [p for p in all_files() if p.endswith(".md") and os.path.dirname(os.path.relpath(p, ROOT)) in ("", "docs")]
         self.assertTrue(any(p.endswith("README.md") for p in docs))
         for path in docs:
-            text = open(path, encoding="utf-8").read()
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
             body = re.sub(r"```.*?```", "", text, flags=re.S)
             have = self.anchors(text)
             for target in re.findall(r"(?<!!)\[[^\]]*\]\(([^)\s]+)\)", body):
@@ -255,7 +256,8 @@ class Links(unittest.TestCase):
             if path.endswith((".md", ".py", ".json", ".sh", ".txt")) or os.path.basename(path) == "adf":
                 if os.path.abspath(path) == os.path.abspath(__file__):
                     continue
-                t = open(path, encoding="utf-8", errors="replace").read()
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    t = f.read()
                 for name in ("docs/spec.md", "live-runs.md", "verified-facts.md", "plugin-facts.md"):
                     self.assertNotIn(name, t, f"{os.path.relpath(path, ROOT)} 還指到 {name}")
         self.assertTrue(os.path.isfile(os.path.join(ROOT, "CHANGELOG.md")))

@@ -37,6 +37,7 @@ PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(PLUGIN_ROOT, "scripts"))
 import adf_config  # noqa: E402
 import adf_docs as docs  # noqa: E402
+import expand  # noqa: E402
 from guard import spec_missing  # noqa: E402
 
 TEMPLATES = os.path.join(PLUGIN_ROOT, "templates")
@@ -127,11 +128,16 @@ def changed_non_doc(cfg: adf_config.Config, since: str) -> list[str] | None:
 # ---------------------------------------------------------------- adf run
 
 def run_command(cfg: adf_config.Config, name: str, command: str, extra: list[str] | None = None, quiet: bool = False,
-                expect_fail: bool = False) -> tuple[int, str]:
-    """上鎖、執行、寫結果檔;回 (exit code, 結果檔相對路徑)。"""
+                expect_fail: bool = False, target: str = "") -> tuple[int, str]:
+    """上鎖、執行、寫結果檔;回 (exit code, 結果檔相對路徑)。部署指令與「代表人同意」的 adf 指令不跑,回 (2, "")。"""
     state = cfg.state_dir
+    full = expand.full_command(command, extra)
+    why = "adf run 不能包在 adf run 裡(兩層會等同一把鎖);裡面那一層直接寫要跑的指令" if os.environ.get("ADF_IN_RUN") else \
+        expand.run_refusal(full, cfg.data, cfg.project, target)
+    if why:
+        print(f"✘ 沒有執行:{why}", file=sys.stderr)
+        return 2, ""
     os.makedirs(os.path.join(state, "results"), exist_ok=True)
-    full = command + ("" if not extra else " " + " ".join(_quote(a) for a in extra))
     wait = int(os.environ.get("ADF_LOCK_WAIT", "1800"))
     with open(os.path.join(state, "run.lock"), "a+") as lock:
         t0 = time.time()
@@ -159,7 +165,7 @@ def run_command(cfg: adf_config.Config, name: str, command: str, extra: list[str
         tail: list[str] = []
         zero = some = False
         try:
-            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")  # 不讓測試在專案裡留下 __pycache__ 把工作區弄髒
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", ADF_IN_RUN="1")  # 不讓測試在專案裡留下 __pycache__ 把工作區弄髒
             p = subprocess.Popen(full, shell=True, cwd=cfg.project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True, errors="replace", env=env)  # stdin 一律關掉,指令才不會等輸入卡住
             assert p.stdout is not None
@@ -200,8 +206,7 @@ def run_command(cfg: adf_config.Config, name: str, command: str, extra: list[str
     return code, rel
 
 
-def _quote(a: str) -> str:
-    return a if re.fullmatch(r"[\w@%+=:,./-]+", a) else "'" + a.replace("'", "'\"'\"'") + "'"
+_quote = expand.quote
 
 
 NOT_STARTED = (126, 127)  # shell 找不到指令、不能執行
@@ -217,45 +222,11 @@ def bare_interpreter(cmd: str) -> bool:
 
 def parse_run(argv: list[str]) -> argparse.Namespace:
     """adf run 的參數自己拆:--cmd 後面的字全部都是指令的一部分,不能丟。"""
-    name, expect, target, extra, cmd = None, False, None, [], None
-    i = 0
-    while i < len(argv):
-        t = argv[i]
-        if t == "--cmd" or t.startswith("--cmd="):
-            rest = ([t[6:]] if t.startswith("--cmd=") else []) + argv[i + 1:]
-            while rest:  # 結尾的 --name <名>、--expect-fail 是給 adf 的
-                if len(rest) >= 3 and rest[-2] == "--name":
-                    name, rest = rest[-1], rest[:-2]
-                elif rest[-1].startswith("--name=") and len(rest) > 1:
-                    name, rest = rest[-1][7:], rest[:-1]
-                elif rest[-1] == "--expect-fail" and len(rest) > 1:
-                    expect, rest = True, rest[:-1]
-                else:
-                    break
-            if not rest or not rest[0].strip():
-                sys.exit("--cmd 後面要接指令:adf run --cmd \"<指令>\" --name <名>")
-            # 第一個字本身含空白 = 加了引號的整行指令,照原樣;其餘的字逐一加引號接回去
-            cmd = " ".join([rest[0] if (len(rest) == 1 or re.search(r"\s", rest[0])) else _quote(rest[0])] + [_quote(x) for x in rest[1:]])
-            break
-        if t == "--name" and i + 1 < len(argv) and target is None:
-            name = argv[i + 1]
-            i += 2
-            continue
-        if t.startswith("--name=") and target is None:
-            name = t[7:]
-        elif t == "--expect-fail" and target is None:
-            expect = True
-        elif target is None and not t.startswith("-"):
-            target = t
-        elif target is None:
-            sys.exit(f"adf run 看不懂「{t}」。用法:adf run <名稱> [要接在指令後面的字…];或 adf run [--expect-fail] --cmd \"<指令>\" --name <名>")
-        else:
-            extra = argv[i:]
-            if extra and extra[0] == "--":
-                extra = extra[1:]
-            break
-        i += 1
-    return argparse.Namespace(cmdname="run", cmd=cmd, name=name, target=target, extra=extra, expect_fail=expect)
+    try:
+        r = expand.split_run(argv)
+    except ValueError as e:
+        sys.exit(str(e))
+    return argparse.Namespace(cmdname="run", **r)
 
 
 def cmd_run(cfg: adf_config.Config, a: argparse.Namespace) -> int:
@@ -271,7 +242,7 @@ def cmd_run(cfg: adf_config.Config, a: argparse.Namespace) -> int:
     if a.target not in cmds:
         have = "、".join(cmds) or "(沒有任何指令)"
         sys.exit(f"設定檔 commands 裡沒有「{a.target}」;現在有:{have}。一次性的指令用 adf run --cmd \"<指令>\" --name <名>")
-    return run_command(cfg, a.name or a.target, cmds[a.target], a.extra, expect_fail=a.expect_fail)[0]
+    return run_command(cfg, a.name or a.target, cmds[a.target], a.extra, expect_fail=a.expect_fail, target=a.target)[0]
 
 
 # ---------------------------------------------------------------- 結果檔
@@ -520,10 +491,10 @@ def gate_required(g: Gate) -> None:
             g.fail(k, f"「{name}」的指令是空指令(「{cmds[name][:60]}」),不管程式對不對都會過", "請人把設定檔 commands 改成真的會跑測試的指令")
             continue
         print(f"── 重跑 {name}:{cmds[name]}", flush=True)
-        code, rel = run_command(cfg, name, cmds[name], quiet=True)
+        code, rel = run_command(cfg, name, cmds[name], quiet=True, target=name)
         d = {}
         try:
-            d = json.loads(read(cfg.abs(rel)))
+            d = json.loads(read(cfg.abs(rel))) if rel else {}
         except (OSError, ValueError):
             pass
         if d.get("no_tests"):
@@ -1212,6 +1183,10 @@ def cmd_second(cfg: adf_config.Config, a: argparse.Namespace) -> int:
         print(f"已產生 {out}/prompt.md(--dry-run,沒有呼叫外部指令)")
         return 0
     cmd = cfg.get("second_opinion.command").replace("{prompt_file}", "prompt.md").replace("{dir}", out)
+    why = expand.run_refusal(cmd, cfg.data, cfg.project)
+    if why:
+        print(f"✘ 沒有執行第二意見的外部指令(second_opinion.command):{why}", file=sys.stderr)
+        return 2
     r = subprocess.run(cmd, shell=True, cwd=out, capture_output=True, text=True)
     write(os.path.join(out, "err.log"), r.stderr)
     if r.returncode != 0 or not r.stdout.strip():

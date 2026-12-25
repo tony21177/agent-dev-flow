@@ -32,7 +32,7 @@ def _cleanup():
 
 
 def clean_env(extra=None):
-    e = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_") and k not in ("ADF_PROJECT", "ADF_NOTES_CHILD")}
+    e = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_") and k not in ("ADF_PROJECT", "ADF_NOTES_CHILD", "ADF_IN_RUN")}
     e.update(extra or {})
     return e
 

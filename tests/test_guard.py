@@ -242,14 +242,16 @@ class FailOpen(unittest.TestCase):
         for raw in ["not json", "[]", '{"tool_name": "Bash", "tool_input": {"command": 5}}', ""]:
             code, out, err = hook("guard.py", None, p, raw=raw)
             self.assertEqual((code, out, err), (0, "", ""), raw)
-        log = open(os.path.join(p, ".adf", "hook.log"), encoding="utf-8").read()
+        with open(os.path.join(p, ".adf", "hook.log"), encoding="utf-8") as f:
+            log = f.read()
         self.assertGreaterEqual(log.count("內部錯誤"), 3)
         self.assertNotIn("command", log)
 
     def test_block_log_has_no_content(self):
         p = mkproj()
         bash(p, "git add -A secret-thing", SUB)
-        log = open(os.path.join(p, ".adf", "hook.log"), encoding="utf-8").read()
+        with open(os.path.join(p, ".adf", "hook.log"), encoding="utf-8") as f:
+            log = f.read()
         self.assertRegex(log, r"\tH1\tagent-dev-flow:implementer\tBash\n")
         self.assertNotIn("secret-thing", log)
 

@@ -2,8 +2,9 @@
 """Bash 指令的簡化解析:把一段指令切成一道道簡單指令,給 guard.py 判斷用。
 
 - heredoc 內文、`#` 註解丟掉;引號拿掉但內容保留,並標記這個字有沒有引號。
-- 指令名稱只認沒有引號的字,所以 echo / grep / python3 -c 的引號參數裡出現關鍵字不會誤擋。
-- 這是簡化版:`bash -c "…"`、`eval` 裡真的會執行的字串不會被看到。
+- 只有每道指令的第一個字是指令名稱(加不加引號都一樣),所以 echo / grep / python3 -c 的引號參數裡出現關鍵字不會誤擋。
+- 雙引號裡的 `$(…)`、反引號真的會執行,拆出來排在那道指令前面;heredoc 內文留在那個 `<<` 的字上(餵給 sh 時要看)。
+- `bash -c "…"`、`eval`、`adf run --cmd` 這類「字串裡才是真正要跑的指令」由 expand.py 展開。
 """
 from __future__ import annotations
 
@@ -51,7 +52,8 @@ def lex(command: str) -> list[list[Tok]]:
     cur: list[Tok] = []
     buf: list[str] = []
     st = {"in_word": False, "quoted": False}
-    pending: list[str] = []  # 這一行出現的 heredoc 結束字
+    pending: list[tuple[str, Tok, bool]] = []  # 這一行出現的 heredoc:(結束字, 那個 << 的字, 結束字有沒有引號)
+    pre: list[list[Tok]] = []  # 雙引號裡的命令替換:比所在的那道指令先執行
 
     def end_word():
         if st["in_word"]:
@@ -62,6 +64,8 @@ def lex(command: str) -> list[list[Tok]]:
 
     def end_cmd():
         end_word()
+        cmds.extend(pre)
+        pre.clear()
         if cur:
             cmds.append(list(cur))
         cur.clear()
@@ -72,13 +76,19 @@ def lex(command: str) -> list[list[Tok]]:
         if c == "\n":
             end_cmd()
             i += 1
-            for delim in pending:  # 跳過 heredoc 內文,直到一行(去頭尾空白)等於結束字
+            for delim, tok, quoted in pending:  # heredoc 內文不當指令,收在那個 << 的字上;直到一行(去頭尾空白)等於結束字
+                body: list[str] = []
                 while i < n:
                     j = s.find("\n", i)
                     line = s[i:] if j < 0 else s[i:j]
                     i = n if j < 0 else j + 1
                     if line.strip() == delim:
                         break
+                    body.append(line)
+                tok.text = "\n".join(body)
+                if not quoted:  # 結束字沒加引號:內文裡的 $(…) 與反引號會執行
+                    for inner in substitutions(tok.text):
+                        cmds.extend(lex(inner))
             pending = []
             continue
         if c == "\\":
@@ -105,6 +115,13 @@ def lex(command: str) -> list[list[Tok]]:
                 if s[j] == "\\" and j + 1 < n and s[j + 1] in '"\\$`':
                     part.append(s[j + 1])
                     j += 2
+                    continue
+                if s.startswith("$(", j) or s[j] == "`":  # 雙引號裡的命令替換:真的會執行
+                    end = _sub_end(s, j)
+                    inner = s[j + (2 if s[j] == "$" else 1):end]
+                    pre.extend(lex(inner.replace('\\"', '"')))
+                    part.append(s[j:end + 1])
+                    j = end + 1
                     continue
                 part.append(s[j])
                 j += 1
@@ -139,8 +156,9 @@ def lex(command: str) -> list[list[Tok]]:
             if m:
                 end_word()
                 delim = next(g for g in (m.group(2), m.group(3), m.group(4)) if g is not None)
-                pending.append(delim)
-                cur.append(Tok("", op="<<"))
+                t = Tok("", op="<<")
+                pending.append((delim, t, m.group(4) is None or "\\" in m.group(0)))
+                cur.append(t)
                 i = m.end()
                 continue
         if c in "<>" or s.startswith("&>", i):
@@ -166,17 +184,60 @@ def lex(command: str) -> list[list[Tok]]:
     return cmds
 
 
+def _sub_end(s: str, j: int) -> int:
+    """s[j] 是 `$(` 或反引號的開頭;回結尾符號的位置(找不到回最後一個字)。"""
+    n = len(s)
+    if s[j] == "`":
+        k = j + 1
+        while k < n and s[k] != "`":
+            k += 2 if s[k] == "\\" else 1
+        return min(k, n - 1)
+    depth = 0
+    k = j + 1
+    while k < n:
+        if s[k] == "\\":
+            k += 2
+            continue
+        if s[k] == "(":
+            depth += 1
+        elif s[k] == ")":
+            depth -= 1
+            if depth == 0:
+                return k
+        k += 1
+    return n - 1
+
+
+def substitutions(text: str) -> list[str]:
+    """一段文字裡的 `$(…)` 與反引號內容(給沒加引號的 heredoc 內文用)。"""
+    out = []
+    j = 0
+    while j < len(text):
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text.startswith("$(", j) or text[j] == "`":
+            end = _sub_end(text, j)
+            out.append(text[j + (2 if text[j] == "$" else 1):end])
+            j = end + 1
+            continue
+        j += 1
+    return out
+
+
 class Cmd:
     """一道簡單指令:words(不含重導向)、redirs [(符號, 目標字)]、env(前置的 X=Y)、argv(去掉包裝後的指令)。"""
 
     def __init__(self, toks: list[Tok]):
         self.words: list[Tok] = []
         self.redirs: list[tuple[str, Tok]] = []
+        self.heredocs: list[str] = []  # heredoc 內文
         k = 0
         while k < len(toks):
             t = toks[k]
             if t.op is not None:
                 if t.op == "<<":
+                    self.heredocs.append(t.text)
                     k += 1
                     continue
                 if k + 1 < len(toks) and toks[k + 1].op is None:
@@ -192,8 +253,8 @@ class Cmd:
 
     @property
     def name(self) -> str:
-        """指令名稱(basename、去掉 @版本);第一個字有引號時回空字串(引號裡的字不當指令)。"""
-        if not self.argv or self.argv[0].quoted:
+        """指令名稱(basename、去掉 @版本)。第一個字加了引號("git" push)一樣是指令。"""
+        if not self.argv:
             return ""
         return cmd_name(self.argv[0].text)
 
@@ -203,6 +264,12 @@ class Cmd:
 
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _KEYWORDS = {"!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "time"}
+
+
+# 前面的包裝指令,以及它們哪些選項後面還要吃一個值
+_WRAP_VALUE_OPTS = {"sudo": ("-u", "-g", "-C", "-h", "-p", "-U"), "nohup": (), "exec": ("-a",), "command": (), "builtin": (),
+                    "setsid": (), "stdbuf": ("-i", "-o", "-e"),
+                    "xargs": ("-n", "-I", "-P", "-L", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--replace")}
 
 
 def cmd_name(text: str) -> str:
@@ -233,10 +300,14 @@ def unwrap(words: list[Tok]) -> tuple[dict, list[Tok]]:
             changed = True
             continue
         name = cmd_name(t.text)
-        if name in ("sudo", "nohup", "exec", "command", "builtin", "setsid", "stdbuf", "xargs"):
+        if name in _WRAP_VALUE_OPTS:
+            takes = _WRAP_VALUE_OPTS[name]
             w = w[1:]
             while w and w[0].text.startswith("-"):
+                opt = w[0].text
                 w = w[1:]
+                if opt in takes and w:
+                    w = w[1:]  # 這個選項的值
             changed = True
         elif name == "env":
             w = w[1:]
@@ -244,6 +315,8 @@ def unwrap(words: list[Tok]) -> tuple[dict, list[Tok]]:
                 if _ASSIGN.match(w[0].text):
                     k, v = w[0].text.split("=", 1)
                     env[k] = v
+                elif w[0].text in ("-u", "--unset", "-C", "--chdir") and len(w) > 1:
+                    w = w[1:]
                 w = w[1:]
             changed = True
         elif name == "nice":
@@ -460,3 +533,162 @@ def write_targets(c: Cmd) -> list[str]:
     elif c.name == "sed":
         out.extend(sed_inplace_files(c.args()))
     return [p for p in out if p and not p.startswith("/dev/")]
+
+
+# ---------------------------------------------------------------- 這道指令會寫到哪裡
+
+def perl_inplace_files(args: list[str]) -> list[str]:
+    """perl -pi -e '…' 檔…(-i 可以黏備份副檔名,可以跟別的旗標黏在一起)。"""
+    inplace = False
+    code_given = False
+    pos = []
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a == "--":
+            pos.extend(args[k + 1:])
+            break
+        if a.startswith("-") and a != "-" and not a.startswith("--"):
+            body = a[1:]
+            for j, ch in enumerate(body):
+                if ch == "i":
+                    inplace = True
+                    break  # 後面的字是備份副檔名
+                if ch in "eE":
+                    code_given = True
+                    if j == len(body) - 1:
+                        k += 1  # 程式碼在下一個字
+                    break
+                if ch in "IMmCx0F":
+                    break  # 後面黏的是這個旗標的值
+            k += 1
+            continue
+        pos.append(a)
+        k += 1
+    if not inplace:
+        return []
+    return pos if code_given else pos[1:]
+
+
+def _dest(args: list[str], value_opts: tuple[str, ...]) -> list[str]:
+    """cp / install / ln 這類「前面是來源、最後一個是目的地」的指令:只有目的地會被寫。"""
+    for k, a in enumerate(args):
+        if a in ("-t", "--target-directory") and k + 1 < len(args):
+            return [args[k + 1]]
+        if a.startswith("--target-directory="):
+            return [a.split("=", 1)[1]]
+    pos = positionals(args, value_opts)
+    return pos[-1:] if len(pos) > 1 else []
+
+
+_REMOVERS = ("rm", "rmdir", "unlink", "shred", "mv")          # 給的是目錄時,底下的東西也跟著沒了
+_ALL_POS = {"touch": ("-d", "-t", "-r", "--date", "--reference"), "truncate": ("-s", "-r", "--size", "--reference"),
+            "chmod": ("--reference",), "chown": ("--reference", "--from"), "rm": (), "rmdir": (), "unlink": (), "shred": ("-n", "-s"),
+            "mv": ("-S", "--suffix")}
+_DEST_ONLY = {"cp": ("-S", "--suffix"), "install": ("-m", "-o", "-g", "-S", "--mode", "--owner", "--group"),
+              "ln": ("-S", "--suffix")}
+
+
+def _before_exec(args: list[str]) -> list[str]:
+    """find 的參數裡,-exec 後面那一段是另一道指令,不是 find 自己的選項。"""
+    out = []
+    k = 0
+    while k < len(args):
+        if args[k] in ("-exec", "-execdir", "-ok", "-okdir"):
+            while k < len(args) and args[k] not in (";", "+"):
+                k += 1
+        else:
+            out.append(args[k])
+        k += 1
+    return out
+
+
+def git_dir(c: Cmd, cur: str) -> str:
+    """git -C <目錄> 指到哪裡(沒有 -C 就是目前的目錄)。"""
+    args = c.args()
+    k = 0
+    d = cur
+    while k < len(args):
+        a = args[k]
+        if a == "-C" and k + 1 < len(args):
+            d = resolve(args[k + 1], d)
+            k += 2
+            continue
+        if a in GIT_VALUE_OPTS:
+            k += 2
+            continue
+        if a.startswith("-"):
+            k += 1
+            continue
+        break
+    return d
+
+
+def git_touched(sub: str | None, gargs: list[str], gdir: str) -> list[str]:
+    """git 會直接改寫工作區哪些檔(只算指得出路徑的:checkout / restore 帶路徑、rm、mv)。"""
+    if sub == "checkout":
+        if "--" in gargs:
+            return gargs[gargs.index("--") + 1:]
+        # 沒有 -- 時分不出是分支還是檔案:磁碟上真的有這個路徑才當成檔案
+        return [a for a in positionals(gargs, ("-b", "-B", "--orphan", "--conflict")) if os.path.exists(resolve(a, gdir))]
+    if sub == "restore":
+        staged = any(a in ("--staged", "-S") for a in gargs)
+        worktree = any(a in ("--worktree", "-W") for a in gargs)
+        if staged and not worktree:
+            return []  # 只動暫存區,工作區的檔沒變
+        return positionals(gargs, ("-s", "--source", "--conflict", "--pathspec-from-file"))
+    if sub in ("rm", "mv"):
+        return [] if "--cached" in gargs else positionals(gargs)
+    return []
+
+
+TREE, REMOVE = 1, 2  # 路徑底下的東西也算:1 = 底下的檔被改寫(git checkout .),2 = 整個被刪掉或搬走(rm -rf、mv)
+
+
+def touched_paths(c: Cmd, cur: str) -> list[tuple[str, int]]:
+    """這道指令會寫、刪、搬的路徑:[(絕對路徑, 0 / TREE / REMOVE)]。
+
+    給所有「不能改某些檔」的規則共用:重導向、tee、sed -i、perl -i、cp / mv / rm / install / ln / truncate / dd / touch、
+    find -delete、git checkout / restore / rm / mv 帶路徑。看不出目標的(git apply、patch)見 unknown_writer。
+    """
+    out: list[tuple[str, int]] = [(resolve(p, cur), 0) for p in write_targets(c)]
+    name, args = c.name, c.args()
+    if name in _ALL_POS:
+        out += [(resolve(p, cur), REMOVE if name in _REMOVERS else 0) for p in positionals(args, _ALL_POS[name])]
+    elif name in _DEST_ONLY:
+        if name == "install" and any(a in ("-d", "--directory") for a in args):
+            out += [(resolve(p, cur), 0) for p in positionals(args, _DEST_ONLY[name])]
+        elif name == "ln" and len(positionals(args, _DEST_ONLY[name])) == 1:
+            out.append((resolve(os.path.basename(positionals(args, _DEST_ONLY[name])[0].rstrip("/")), cur), 0))
+        else:
+            out += [(resolve(p, cur), 0) for p in _dest(args, _DEST_ONLY[name])]
+    elif name == "dd":
+        out += [(resolve(a[3:], cur), 0) for a in args if a.startswith("of=") and not a.startswith("of=/dev/")]
+    elif name == "perl":
+        out += [(resolve(p, cur), 0) for p in perl_inplace_files(args)]
+    elif name == "find" and "-delete" in _before_exec(args):
+        starts = []
+        for a in args:
+            if a.startswith("-") or a in ("(", "!"):
+                break
+            starts.append(a)
+        out += [(resolve(p, cur), REMOVE) for p in (starts or ["."])]
+    elif name == "git":
+        sub, gargs = git_sub(c)
+        gdir = git_dir(c, cur)
+        out += [(resolve(p, gdir), REMOVE if sub in ("rm", "mv") else TREE) for p in git_touched(sub, gargs, gdir)]
+    return out
+
+
+def unknown_writer(c: Cmd, cur: str) -> tuple[str, str] | None:
+    """會改檔、但從指令看不出改哪些檔的:回 (指令的叫法, 它在哪個目錄做);不是這類回 None。"""
+    name, args = c.name, c.args()
+    if name == "patch":
+        return None if "--dry-run" in args else ("patch", cur)
+    if name == "git":
+        sub, gargs = git_sub(c)
+        if sub == "apply" and not any(a in ("--check", "--stat", "--numstat", "--summary") for a in gargs):
+            return "git apply", git_dir(c, cur)
+        if sub == "stash" and positionals(gargs)[:1] in (["pop"], ["apply"]):
+            return "git stash " + positionals(gargs)[0], git_dir(c, cur)
+    return None

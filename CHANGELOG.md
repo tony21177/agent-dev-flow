@@ -1,5 +1,37 @@
 # 變更紀錄
 
+## 0.1.1(2026-12-25)安全修正,已安裝的人請更新
+
+**裝了 0.1.0 的人要更新**:`claude plugin update agent-dev-flow@agent-dev-flow --scope project`,然後重開對話;從本機資料夾加進來的,把那個資料夾更新到這一版(例如 `git pull`)。設定檔不用改。
+
+修掉的洞(公開後由使用者回報):
+
+- **`adf run` 是 hook 的後門。** 同一道指令直接下會被 H1、H2、H3、H4、H5、H11 擋,包成 `adf run --cmd "<指令>"` 就全部放行:主對話改產品程式、子 agent `git push` 與讀金鑰類的檔、唯讀角色改檔、子 agent 跑 `adf confirm`、任何 agent 跑 `adf override` 或建立開關檔。建議的允許規則有 `Bash(adf:*)`,所以不會跳出詢問。
+- **`adf run deploy` 直接部署**,不看 gate 通過紀錄,子 agent 也能跑。
+- 同一類:`sh -c`、`bash -c`、`eval`、雙引號裡的 `$(…)` 與反引號、餵給 `sh` 的 heredoc、同一行設的變數拿來當指令、`find -exec`、`xargs -n 1 …`、`npm run <script>`、`make <目標>`、第二意見的外部指令,裡面的指令都沒有檢查。
+- `rm -rf .claude`、`mv .claude …` 可以把設定檔與開關檔所在的目錄整個弄走(H11 之前只比對檔案本身)。
+- 指令名稱加引號(`"git" push`、`'adf' override x`)整道指令不檢查;`python3 -u <路徑>/adf …` 認不出是 `adf`;子 agent 用重導向讀金鑰類的檔(`cat < .env`)不擋。
+
+現在的做法:
+
+- hook 把包在裡面真正要跑的指令拿出來,用同一個人的身分走同一套檢查;`adf run <名稱>` 展開成設定檔的指令加上額外參數再查;包好幾層也一樣。看不出裡面要跑什麼(指令名稱是變數或另一道指令的輸出、包超過 8 層)就擋。
+- `adf run` 自己拒絕(不經 hook、人在終端機直接下也一樣):名稱是 `deploy` 或內容就是設定檔的部署指令 → 要用 `adf deploy`;裡面再呼叫 `adf confirm`、`adf override`、`adf setup --merge` / `--remove`、`adf deploy`、或再包一層 `adf run` → 不執行。`adf gate` 的必跑指令與第二意見的外部指令也套同一條。
+- H4(主對話不改產品程式)補上 `cp`、`mv`、`rm`、`install`、`ln`、`truncate`、`dd`、`touch`、`perl -pi`、`sed -i` 的各種寫法、`find -delete`、`git checkout` / `git restore` 帶路徑、`git rm`、`git mv`;看不出會改哪些檔的 `git apply`、`git stash pop`、`git stash apply`、`patch` 在專案裡一律擋,訊息說派 implementer。H3、H11 用同一份「這道指令會寫到哪裡」的判斷。
+
+行為有變、可能要留意的地方:
+
+- 主對話用 `git checkout -- <產品程式的檔>`、`git restore`、`git apply`、`git stash pop` 還原或套用改動會被 H4 擋(之前不擋)。要做就派 implementer,或由人在終端機做。
+- 唯讀角色的 `cp <專案裡的檔> <專案外>` 現在不擋了(之前把來源也當成被改的檔)。
+- `adf run` 裡再呼叫 `adf run` 現在直接拒絕(之前會兩層互等同一把鎖,卡到逾時)。
+- 設定檔的指令、`package.json` 的 script、`Makefile` 自己寫到的檔不算角色在改專案(例如測試指令先清掉輸出目錄),其餘規則照查。
+
+還是看不到的:腳本檔的內容(`sh x.sh`、`python3 x.py`)、別的語言裡再呼叫的指令、環境變數的值。寫在 README 第 12 節。
+
+其他:
+
+- 測試:每一條會看 Bash 指令的 hook 都有一組「直接下、用各種方式包起來」的表,新增 hook 沒補會失敗。
+- README:Python 3.13 也跑過單元測試(別人回報)。
+
 ## 只改說明(2026-12-25)
 
 - README 寫清楚:平常直接講需求就好,不用每次打 `/agent-dev-flow:flow`。程式沒有變,版號不變。

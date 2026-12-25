@@ -14,6 +14,9 @@
   - 開關檔 .claude/agent-dev-flow.off 存在就全部放行;沒有設定檔也全部放行(開場提醒會講)。
   - 紀錄只記「時間、代號、主對話或角色名、工具名」,不記指令、訊息、檔案內容。
   - H9 讀受保護檔案的值只在記憶體比對,不印、不記。
+
+包起來的指令:adf run --cmd、adf run <名稱>、sh -c、eval、命令替換、npm script、make 目標等,先由 expand.py 把裡面真正
+要跑的指令拿出來,再用同一個人的身分走同一套規則(check_bash 會自己往裡面走)。看不出裡面要跑什麼就擋。
 """
 from __future__ import annotations
 
@@ -26,8 +29,10 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adf_config  # noqa: E402
 import adf_docs  # noqa: E402
-from bashlex import (Block, Cmd, cmd_name, commit_info, git_sub, has_f_flag, parse_bash, positionals,  # noqa: E402
-                     resolve, tag_writes, write_targets)
+from bashlex import (REMOVE, Block, Cmd, commit_info, git_dir, git_sub, has_f_flag, parse_bash, positionals, resolve,  # noqa: E402
+                     tag_writes, touched_paths, unknown_writer)
+from expand import (MAX_DEPTH, Unknown, adf_sub, assignments, cmd_matches, expansions, manages, pattern_tokens,  # noqa: E402
+                    split_run, starts_with_substitution)
 
 AGENT_TOOLS = ("Agent", "Task")
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit", "MultiEdit")
@@ -37,7 +42,6 @@ H11_FILE = ("開關檔與設定檔只能由人改,檔案沒有被動到;" + ASK_
             + "。回報時寫清楚要人改設定檔的哪個欄位、改成什麼值(例:\"hooks\": {\"H4\": false}),由人自己用編輯器改")
 NOT_RUN = ";這一整行指令都沒有執行(串在一起的其他指令也沒有)"
 READERS = ("cat", "head", "tail", "less", "more", "grep", "egrep", "rg", "source", ".", "awk", "sed", "strings", "xxd", "base64")
-FILE_CHANGERS = ("touch", "rm", "mv", "cp", "ln", "install", "truncate", "dd", "chmod")
 GIT_COPY_LOCAL = ("checkout", "restore", "reset", "clean", "switch")
 GIT_CHANGES = ("commit", "checkout", "switch", "reset", "stash", "restore", "merge", "rebase", "clean", "rm", "mv",
                "apply", "am", "cherry-pick", "revert", "pull", "add", "push")
@@ -68,56 +72,14 @@ class Ctx:
         return f"cd {self.project} && python3 {adf} " + " ".join(args)
 
 
-# ---------------------------------------------------------------- 指令比對
-
-def cmd_tokens(c: Cmd) -> list[str]:
-    """這道指令的字(去掉包裝與前面的 bash / sh);指令名稱有引號時回空。"""
-    if not c.argv or c.argv[0].quoted:
-        return []
-    toks = [t.text for t in c.argv]
-    if cmd_name(toks[0]) in ("bash", "sh", "zsh") and len(toks) > 1 and not toks[1].startswith("-"):
-        toks = toks[1:]
-    return toks
-
-
-def pattern_tokens(pattern: str) -> list[str]:
-    """設定檔裡寫的指令 → 要比對的字。有好幾道(a && b)時只取最後一道(真正做事的那道)。"""
-    cmds = [x for x in parse_bash(pattern) if cmd_tokens(x)]
-    return cmd_tokens(cmds[-1]) if cmds else []
-
-
-def _same_first(a: str, b: str) -> bool:
-    a, b = re.sub(r"^(\./)+", "", a), re.sub(r"^(\./)+", "", b)
-    if "/" in b:
-        return a == b or a.endswith("/" + b)
-    return cmd_name(a) == b
-
-
-def cmd_matches(c: Cmd, pat: list[str]) -> bool:
-    toks = cmd_tokens(c)
-    if not toks or not pat or not _same_first(toks[0], pat[0]):
-        return False
-    return all(p in toks[1:] for p in pat[1:])
-
-
-def adf_sub(c: Cmd) -> list[str] | None:
-    """是 adf 指令就回它的參數(adf …、/路徑/bin/adf …、python3 /路徑/adf …),不是回 None。"""
-    toks = cmd_tokens(c)
-    if not toks:
-        return None
-    if cmd_name(toks[0]) == "adf":
-        return toks[1:]
-    if re.match(r"^python(\d+(\.\d+)*)?$", cmd_name(toks[0])) and len(toks) > 1 and cmd_name(toks[1]) == "adf":
-        return toks[2:]
-    return None
-
-
 # ---------------------------------------------------------------- 各條規則
 
-def is_protected_file(ctx: Ctx, path: str, cur: str) -> bool:
-    """開關檔或設定檔(H11)。"""
-    p = resolve(path, cur)
-    return p == os.path.normpath(ctx.off_path) or p == os.path.normpath(ctx.config_path)
+def is_protected_file(ctx: Ctx, p: str, deep: int = 0) -> bool:
+    """開關檔或設定檔(H11);整個目錄被刪掉或搬走時,裡面有這兩個檔也算(rm -rf .claude)。"""
+    for f in (os.path.normpath(ctx.off_path), os.path.normpath(ctx.config_path)):
+        if p == f or (deep == REMOVE and adf_config.rel_to(f, p) is not None):
+            return True
+    return False
 
 
 def role_can_write(ctx: Ctx, path: str, cur: str) -> bool:
@@ -133,6 +95,19 @@ def role_can_write(ctx: Ctx, path: str, cur: str) -> bool:
     return ctx.role != "examiner" or p.endswith(".must-test.md")
 
 
+def hits_product(ctx: Ctx, p: str, deep: int) -> bool:
+    """這個路徑在產品程式裡;deep 時,產品程式在這個路徑底下也算(rm -rf .)。"""
+    dirs = ctx.cfg.get("product_paths") or []
+    if adf_config.under_any(p, ctx.project, dirs):
+        return True
+    if deep:
+        for d in dirs:
+            d = d.strip()
+            if d and adf_config.rel_to(d if os.path.isabs(d) else os.path.join(ctx.project, d), p) is not None:
+                return True
+    return False
+
+
 def h3_msg(ctx: Ctx) -> str:
     where = ctx.cfg.get(ROLE_DIR_KEY[ctx.role])
     return (f"{ROLE_ZH[ctx.role]}角色只能寫自己的報告({where}/"
@@ -140,48 +115,109 @@ def h3_msg(ctx: Ctx) -> str:
             "要改的地方寫進報告,交給主對話")
 
 
-def check_bash(ctx: Ctx, command: str) -> None:
+CANNOT_TELL = ("看不出包在裡面真正要跑的指令({what});包在 adf run、sh -c、eval 裡的指令要直接寫出來,"
+               "不要用變數或命令替換當指令名稱,也不要包太多層。" + ASK_HUMAN)
+USE_DEPLOY = "不直接執行部署指令;先讓 adf gate 通過,得到能同意部署的人當次同意後用 adf deploy(adf run 不能拿來部署)"
+
+
+def cannot_tell(ctx: Ctx, what: str) -> Block | None:
+    """看不出要跑什麼時用哪一條擋:這個身分開著的第一條;相關的都關掉了就不擋。"""
+    order = (["H2"] if ctx.is_sub else []) + (["H3"] if ctx.role in adf_config.READONLY_ROLES else []) + \
+            ([] if ctx.is_sub else ["H4"]) + ["H5", "H11", "H1"]
+    code = next((h for h in order if ctx.on[h]), None)
+    return Block(code, CANNOT_TELL.format(what=what[:60])) if code else None
+
+
+class Scope:
+    """走到哪一層:目前目錄、是不是在等待迴圈裡、是不是在 adf run 裡、哪些路徑是人寫在設定檔或專案腳本裡的。"""
+
+    def __init__(self, cur: str, depth: int = 0, in_while: bool = False, in_run: bool = False, strict: bool = False,
+                 waive: frozenset = frozenset(), variables: dict | None = None):
+        self.cur, self.depth, self.in_while, self.in_run, self.strict, self.waive = cur, depth, in_while, in_run, strict, waive
+        self.variables = dict(variables or {})
+
+
+def collect_touched(ctx: Ctx, text: str, cwd: str, depth: int = 0) -> set:
+    """這段字(含它包著的)會寫到哪些路徑;給「人寫在設定檔裡的指令」算豁免用,不做任何判斷。"""
+    out: set = set()
+    if depth > MAX_DEPTH:
+        return out
+    cur, variables, prev = cwd, {}, None
+    for c in parse_bash(text):
+        variables.update(assignments(c))
+        if not c.argv:
+            continue
+        out.update(p for p, _ in touched_paths(c, cur))
+        try:
+            for x in expansions(c, cur, ctx.project, ctx.cfg.data, variables, prev):
+                out |= collect_touched(ctx, x.text, x.cwd, depth + 1)
+        except Unknown:
+            pass
+        if c.name == "cd":
+            pos = positionals(c.args())
+            cur = resolve(pos[0], cur) if pos and pos[0] != "-" else cwd
+        prev = c
+    return out
+
+
+def check_bash(ctx: Ctx, command: str, scope: Scope | None = None) -> None:
     if not isinstance(command, str):
         raise TypeError("command")
+    sc = scope or Scope(ctx.cwd)
     cfg, on = ctx.cfg, ctx.on
+    if sc.depth > MAX_DEPTH:
+        b = cannot_tell(ctx, "包了太多層")
+        if b:
+            raise b
+        return
+    if sc.strict and starts_with_substitution(command):
+        b = cannot_tell(ctx, "指令名稱是 $(…) 的結果")
+        if b:
+            raise b
     cmds = parse_bash(command)
     loops: list[str] = []
-    cur = ctx.cwd
+    cur = sc.cur
+    start = sc.cur
+    variables = dict(sc.variables)
+    prev: Cmd | None = None
     deploy_pat = pattern_tokens(cfg.get("commands", {}).get("deploy", "")) if cfg.status == "ok" else []
     for c in cmds:
+        variables.update(assignments(c))  # c='…'、export c='…';後面拿 $c 當指令時要知道內容
         name = c.name
         args = c.args()
-        first = c.first.text if c.first is not None and not c.first.quoted else ""
+        first = c.first.text if c.first is not None else ""
         if first in ("while", "until"):
             loops.append("w")
         elif first in ("for", "select"):
             loops.append("f")
         elif first == "done" and loops:
             loops.pop()
-        targets = write_targets(c)
-        touched = list(targets)
-        if name in FILE_CHANGERS:
-            touched += positionals(args)
+        in_while = sc.in_while or "w" in loops
+        touched = touched_paths(c, cur)       # [(絕對路徑, 底下算不算)]:所有「不能改某些檔」的規則共用
+        unknown = unknown_writer(c, cur)      # 會改檔但看不出改哪些(git apply、stash pop、patch)
         sub, gargs = git_sub(c)
         asub = adf_sub(c)
+        managing = manages(asub)
 
         # H11:開關、設定檔、人工放行
         if on["H11"]:
-            if any(is_protected_file(ctx, p, cur) for p in touched):
+            if any(is_protected_file(ctx, p, deep) for p, deep in touched):
                 raise Block("H11", H11_FILE)
             if asub:
                 if asub[0] == "confirm" and ctx.is_sub:
                     raise Block("H11", "規格的確認行代表人的同意,只能由主對話在人說了可以之後執行;你把要確認的事列出來回報主對話")
+                if asub[0] == "confirm" and sc.in_run:
+                    raise Block("H11", "adf confirm 不能包在 adf run 裡;人說了可以之後,由主對話直接執行 adf confirm")
                 if asub[0] == "override":
                     raise Block("H11", "人工放行只能由人在 Claude Code 以外的終端機執行;" + ASK_HUMAN
                                 + "。人要執行的指令:" + ctx.human_cmd("override", '"<理由>"'))
-                if asub[0] == "setup" and ("--merge" in asub or "--remove" in asub) and "--dry-run" not in asub:
-                    flag = "--merge" if "--merge" in asub else "--remove"
+                if managing.startswith("adf setup"):
+                    flag = managing.split()[-1]
                     raise Block("H11", f"adf setup {flag} 會改設定檔,只能由人在 Claude Code 以外的終端機執行;"
                                        f"你可以加 --dry-run 看會改什麼。人要執行的指令:" + ctx.human_cmd("setup", flag))
 
         # H8:pgrep -f 等待迴圈
-        if on["H8"] and "w" in loops and name == "pgrep" and has_f_flag(args):
+        if on["H8"] and in_while and name == "pgrep" and has_f_flag(args):
             raise Block("H8", "不要用 pgrep -f 寫等待迴圈(它會比對到自己這道指令,永遠等不完);"
                               "等背景工作用完成通知,或用 adf run 的排隊")
 
@@ -202,57 +238,86 @@ def check_bash(ctx: Ctx, command: str) -> None:
                 if any(adf_config.match_globs(p, globs) for p in paths):
                     raise Block("H1", "這個檔在「不能進 git」的清單(protected.no_commit);不要 commit 金鑰檔")
 
+        is_run_deploy = bool(asub) and asub[0] == "run" and _run_target(asub) == "deploy"
+
         # H2:子 agent 禁區
         if ctx.is_sub and on["H2"]:
             if sub == "push":
                 raise Block("H2", f"子 agent 不能 git push;{TO_MAIN}")
             if sub == "tag" and tag_writes(gargs):
                 raise Block("H2", f"子 agent 不能建立或刪除 git tag;{TO_MAIN}")
-            if asub and asub[:1] == ["deploy"]:
+            if (asub and asub[:1] == ["deploy"]) or is_run_deploy:
                 raise Block("H2", f"子 agent 不能部署;{TO_MAIN}")
             if deploy_pat and cmd_matches(c, deploy_pat):
                 raise Block("H2", f"子 agent 不能執行部署指令;{TO_MAIN}")
-            if name in READERS and any(adf_config.match_globs(a, cfg.get("protected.no_read") or adf_config.SECRET_GLOBS)
-                                       for a in positionals(args)):
+            no_read = cfg.get("protected.no_read") or adf_config.SECRET_GLOBS
+            if (name in READERS and any(adf_config.match_globs(a, no_read) for a in positionals(args))) or \
+                    any(op == "<" and adf_config.match_globs(t.text, no_read) for op, t in c.redirs):
                 raise Block("H2", f"子 agent 不能讀金鑰類的檔(protected.no_read);{TO_MAIN}")
-            if any(adf_config.under_any(resolve(p, cur), ctx.project, cfg.get("protected.subagent_no_edit") or [])
-                   for p in touched):
+            if any(adf_config.under_any(p, ctx.project, cfg.get("protected.subagent_no_edit") or []) for p, _ in touched):
                 raise Block("H2", f"子 agent 不能改這個檔(protected.subagent_no_edit);{TO_MAIN}")
 
         # H3:唯讀角色不改專案
         if ctx.role in adf_config.READONLY_ROLES and on["H3"]:
-            gdir = cur
-            ga = c.args()
-            if sub and "-C" in ga[:ga.index(sub)] and ga.index("-C") + 1 < len(ga):
-                gdir = resolve(ga[ga.index("-C") + 1], cur)
+            gdir = git_dir(c, cur) if sub else cur
             # 專案外的複本(git worktree)裡還原、重設檔案不算改專案;commit、stash 會動到共用的 repo,照擋
             outside = adf_config.rel_to(gdir, ctx.project) is None
             if sub in GIT_CHANGES and not (outside and sub in GIT_COPY_LOCAL):
                 raise Block("H3", f"{ROLE_ZH[ctx.role]}角色不能執行會改動專案的 git {sub};"
                                   "要在別的狀態下測,用 git worktree add <專案外的暫存目錄> 開一份複本")
-            if any(not role_can_write(ctx, p, cur) for p in touched):
+            if any(p not in sc.waive and not role_can_write(ctx, p, cur) for p, _ in touched):
+                raise Block("H3", h3_msg(ctx))
+            if unknown and adf_config.rel_to(unknown[1], ctx.project) is not None:
                 raise Block("H3", h3_msg(ctx))
 
         # H5:部署只走 adf deploy、自訂擋下的指令
         if on["H5"]:
-            if not ctx.is_sub and deploy_pat and cmd_matches(c, deploy_pat):
-                raise Block("H5", "不直接執行部署指令;先讓 adf gate 通過,得到能同意部署的人當次同意後用 adf deploy")
+            if not ctx.is_sub and ((deploy_pat and cmd_matches(c, deploy_pat)) or is_run_deploy
+                                   or (sc.in_run and asub and asub[:1] == ["deploy"])):
+                raise Block("H5", USE_DEPLOY)
             for b in cfg.get("blocked_commands") or []:
                 who = b.get("who", "all")
                 if (who == "all" or (who == "sub") == ctx.is_sub) and cmd_matches(c, pattern_tokens(b["match"])):
                     raise Block("H5", (b.get("say") or "這個指令在設定檔的 blocked_commands 裡").strip())
 
         # H4:主對話用 Bash 寫產品程式
-        if not ctx.is_sub and on["H4"]:
-            if any(adf_config.under_any(resolve(p, cur), ctx.project, cfg.get("product_paths") or []) for p in targets):
+        if not ctx.is_sub and on["H4"] and (cfg.get("product_paths") or []):
+            if any(p not in sc.waive and hits_product(ctx, p, deep) for p, deep in touched):
                 raise Block("H4", "主對話不改產品程式(product_paths);派 implementer 去改")
+            if unknown and adf_config.rel_to(unknown[1], ctx.project) is not None:
+                raise Block("H4", f"{unknown[0]} 看不出會改到哪些檔,可能改到產品程式(product_paths);主對話不改產品程式,"
+                                  "派 implementer 去做")
+
+        # 包在這道指令裡、真正要跑的指令:同一個人、同一套規則
+        try:
+            inner = expansions(c, cur, ctx.project, cfg.data, variables, prev)
+        except Unknown as u:
+            inner = []
+            if sc.strict or adf_sub(c) or c.name in ("eval",) or (c.argv and c.argv[0].text.startswith("$") and sc.depth > 0):
+                b = cannot_tell(ctx, str(u))
+                if b:
+                    raise b
+        for x in inner:
+            waive = sc.waive
+            if x.trusted is not None:  # 人寫在設定檔或專案腳本裡的那一段,自己寫到的檔不算這個角色在改專案
+                waive = waive | frozenset(collect_touched(ctx, x.trusted, x.cwd))
+            check_bash(ctx, x.text, Scope(x.cwd, sc.depth + 1, in_while, sc.in_run or x.in_run, x.strict, waive, variables))
 
         if name == "cd":
             pos = positionals(args)
             if pos and pos[0] != "-":
                 cur = resolve(pos[0], cur)
             elif pos:
-                cur = ctx.cwd  # cd - 回到哪裡不確定,當成回到專案
+                cur = start if sc.depth else ctx.cwd  # cd - 回到哪裡不確定,當成回到專案
+        if c.argv:
+            prev = c
+
+
+def _run_target(asub: list[str]) -> str:
+    try:
+        return split_run(asub[1:]).get("target") or ""
+    except ValueError:
+        return ""
 
 
 def spec_missing(content: str) -> list[str]:
