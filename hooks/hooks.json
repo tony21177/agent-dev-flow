@@ -1,0 +1,20 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" session_brief.py"}]},
+      {"matcher": "compact", "hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" notes_hook.py"}]}
+    ],
+    "PreToolUse": [
+      {"matcher": "*", "hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" guard.py"}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" lang_check.py"}]}
+    ],
+    "PreCompact": [
+      {"hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" notes_hook.py", "timeout": 150}]}
+    ],
+    "SessionEnd": [
+      {"hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" notes_hook.py"}]}
+    ]
+  }
+}

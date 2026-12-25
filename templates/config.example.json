@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "language": "zh-TW",
+  "approvers": ["負責人"],
+  "deploy_approvers": ["負責人"],
+  "product_paths": ["src"],
+  "ui_paths": ["src/ui"],
+  "heavy_paths": ["src/payment"],
+  "commands": {
+    "test": "npm test",
+    "typecheck": "npm run typecheck",
+    "e2e": "npm run e2e",
+    "deploy": "npm run deploy"
+  },
+  "gate": {"required": ["test", "typecheck"]},
+  "has_ui": true,
+  "ui": {"base_url": "http://localhost:3000", "users": "第一次用、用手機、沒有耐心讀說明的一般人", "viewports": [390, 320]},
+  "second_opinion": {"enabled": false, "command": ""},
+  "protected": {
+    "no_read": [".env", ".env.*", "*.pem", "*.key", "*.keystore", "*.jks", "settings.local.json"],
+    "no_commit": [".env", ".env.*", "*.pem", "*.key", "*.keystore", "*.jks", "settings.local.json"],
+    "data": "測試只能用自己建、用完刪掉的帳號與資料;不碰正式環境",
+    "subagent_no_edit": [".claude/agent-dev-flow.json", ".claude/agent-dev-flow.off", ".claude/settings.json", ".claude/settings.local.json"]
+  },
+  "outbound_tools": [],
+  "blocked_commands": [],
+  "models": {"implementer": "opus", "acceptance": "opus", "researcher": "fable", "examiner": "inherit", "reviewer": "inherit"},
+  "docs": {"specs": "docs/specs", "acceptance": "docs/acceptance", "reviews": "docs/reviews", "research": "docs/research"},
+  "hooks": {},
+  "notes": {"enabled": true, "memory_dir": "docs/notes", "inbox": ".adf/notes-inbox", "model": "opus"}
+}

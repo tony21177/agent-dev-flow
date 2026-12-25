@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小費計算機</title>
+<style>
+body { font-family: sans-serif; margin: 16px; max-width: 420px; }
+label { display: block; margin-top: 12px; }
+input { font-size: 18px; padding: 8px; width: 100%; box-sizing: border-box; }
+#out { margin-top: 16px; font-size: 18px; }
+</style>
+</head>
+<body>
+<h1>小費計算機</h1>
+<label>帳單金額(元)<input id="bill" inputmode="decimal" value="1000"></label>
+<label>小費(%)<input id="pct" inputmode="decimal" value="10"></label>
+<div id="out"></div>
+<script src="tip.js"></script>
+<script>
+function show() {
+  var bill = parseFloat(document.getElementById('bill').value);
+  var pct = parseFloat(document.getElementById('pct').value);
+  var out = document.getElementById('out');
+  if (isNaN(bill) || isNaN(pct) || bill < 0 || pct < 0) { out.textContent = '請輸入 0 以上的數字'; return; }
+  var tip = Math.round(bill * pct / 100);
+  out.textContent = '小費 ' + tip + ' 元,總共 ' + (bill + tip) + ' 元';
+}
+document.getElementById('bill').addEventListener('input', show);
+document.getElementById('pct').addEventListener('input', show);
+show();
+</script>
+</body>
+</html>

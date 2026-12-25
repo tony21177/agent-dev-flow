@@ -1,0 +1,1694 @@
+#!/usr/bin/env python3
+"""adf:agent-dev-flow 的把關程式。
+
+  adf doctor                         每條檢查開或關、為什麼;沒有保護的層
+  adf run <名稱> [額外參數…]          跑設定檔 commands 裡的指令,一次一支,留下綁 commit 的結果檔
+  adf run --cmd "<指令>" --name <名>  跑一次性的指令(同樣上鎖、留結果檔);--cmd 後面的字都算指令
+  adf run --expect-fail --cmd "<指令>" --name <名>   預期這支指令會失敗(重級「改壞」用):失敗才算數
+  adf gate <規格檔> [--base <commit>] 交付前逐關檢查;全過才印「可以交付」
+  adf gate --no-spec "<理由>"         不進流程的小修(最多動 2 個產品檔)
+  adf deploy                         目前的 commit 過了 gate 才執行設定檔的部署指令
+  adf second-opinion <規格檔> <輪次> <截圖目錄> <這版改了什麼的文字檔> [--dry-run]
+  adf setup --detect | --rules | --apply <答案檔> [--dry-run] | --refresh | --merge [--dry-run] | --remove [--dry-run]
+  adf confirm <規格檔> --who <誰> --quote "<原話>"   人確認規格後記一行(帶規格指紋)
+  adf confirm <規格檔> --diff                        只看:跟上次確認相比改了哪些行(請人確認前列給他看)
+  adf stamp <規格檔>                 印出報告開頭要貼的 commit 與規格指紋
+  adf notes [--clear]                看待整理的長期筆記候選;整理完清掉
+  adf override "<理由>"              人工放行一次(只能由人在 Claude Code 以外的終端機執行)
+
+結果與紀錄都放專案的 .adf/(不進版控)。只用 Python 標準函式庫。
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(PLUGIN_ROOT, "scripts"))
+import adf_config  # noqa: E402
+import adf_docs as docs  # noqa: E402
+from guard import spec_missing  # noqa: E402
+
+TEMPLATES = os.path.join(PLUGIN_ROOT, "templates")
+BEGIN, END = "<!-- agent-dev-flow:begin -->", "<!-- agent-dev-flow:end -->"
+TAGS = docs.TAGS
+NOTES_OFF = "關閉方法:由人把設定檔 .claude/agent-dev-flow.json 的 notes.enabled 改成 false"
+SELF = os.path.realpath(__file__)
+
+
+def now() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def read(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def write(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def append(path: str, line: str) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def human(cfg: adf_config.Config, *args: str) -> str:
+    return f"cd {cfg.project} && python3 {SELF} " + " ".join(args)
+
+
+def need_config(cfg: adf_config.Config) -> None:
+    if cfg.status == "missing":
+        sys.exit("這個專案還沒設定(找不到 .claude/agent-dev-flow.json);請在 Claude Code 裡打 /agent-dev-flow:setup")
+    if cfg.status == "broken":
+        sys.exit(f"設定檔 {adf_config.CONFIG_REL} 讀不懂:{cfg.error}。請人修好這個檔再跑。")
+
+
+# ---------------------------------------------------------------- git
+
+def dirty_files(project: str) -> list[str]:
+    code, out = adf_config.git(project, "-c", "core.quotepath=false", "status", "--porcelain")
+    if code != 0:
+        return ["(不是 git repo)"]
+    files = []
+    for line in out.splitlines():
+        p = line[3:].split(" -> ")[-1].strip().strip('"')
+        if p.startswith(adf_config.STATE_REL + "/") or p == adf_config.STATE_REL:
+            continue
+        files.append(p)
+    return files
+
+
+def changed(project: str, a: str, b: str = "HEAD") -> list[str] | None:
+    code, out = adf_config.git(project, "-c", "core.quotepath=false", "diff", "--name-only", a, b)
+    return [l for l in out.splitlines() if l.strip()] if code == 0 else None
+
+
+def is_product(cfg: adf_config.Config, rel: str) -> bool:
+    """產品程式:有設 product_paths 就照它;沒設就是「文件、.claude、.adf 以外的檔」。"""
+    paths = cfg.get("product_paths") or []
+    full = cfg.abs(rel)
+    if paths:
+        return adf_config.under_any(full, cfg.project, paths)
+    docs = list((cfg.get("docs") or {}).values()) + ["docs", ".claude", adf_config.STATE_REL, cfg.get("notes.memory_dir")]
+    return not (rel.lower().endswith((".md", ".txt")) or adf_config.under_any(full, cfg.project, docs))
+
+
+def product_changed(cfg: adf_config.Config, since: str) -> list[str] | None:
+    files = changed(cfg.project, since)
+    return None if files is None else [f for f in files if is_product(cfg, f)]
+
+
+def doc_only(cfg: adf_config.Config, rel: str) -> bool:
+    """改了不用重新驗收的檔:規格、驗收表、審查報告、調研、長期筆記、流程回饋、.adf/。其他任何檔(含測試、設定檔)都要。"""
+    dirs = [v for v in (cfg.get("docs") or {}).values() if v] + [cfg.get("notes.memory_dir") or "", adf_config.STATE_REL]
+    return rel == "docs/flow-feedback.md" or adf_config.under_any(cfg.abs(rel), cfg.project, [d for d in dirs if d])
+
+
+def changed_non_doc(cfg: adf_config.Config, since: str) -> list[str] | None:
+    files = changed(cfg.project, since)
+    return None if files is None else [f for f in files if not doc_only(cfg, f)]
+
+
+# ---------------------------------------------------------------- adf run
+
+def run_command(cfg: adf_config.Config, name: str, command: str, extra: list[str] | None = None, quiet: bool = False,
+                expect_fail: bool = False) -> tuple[int, str]:
+    """上鎖、執行、寫結果檔;回 (exit code, 結果檔相對路徑)。"""
+    state = cfg.state_dir
+    os.makedirs(os.path.join(state, "results"), exist_ok=True)
+    full = command + ("" if not extra else " " + " ".join(_quote(a) for a in extra))
+    wait = int(os.environ.get("ADF_LOCK_WAIT", "1800"))
+    with open(os.path.join(state, "run.lock"), "a+") as lock:
+        t0 = time.time()
+        said = False
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if not said:
+                    lock.seek(0)
+                    print(f"另一支正在跑({lock.read().strip() or '不知道是哪一支'}),等它結束…", flush=True)
+                    said = True
+                if time.time() - t0 > wait:
+                    print(f"等了 {wait} 秒還沒輪到,放棄(exit 3)。不要繞過,回報給主對話。", file=sys.stderr)
+                    return 3, ""
+                time.sleep(1)
+        lock.seek(0)
+        lock.truncate()
+        lock.write(f"{name},開始於 {dt.datetime.now():%H:%M}")
+        lock.flush()
+        commit = adf_config.head(cfg.project)
+        dirty = bool(dirty_files(cfg.project))
+        started = now()
+        tail: list[str] = []
+        zero = some = False
+        try:
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")  # 不讓測試在專案裡留下 __pycache__ 把工作區弄髒
+            p = subprocess.Popen(full, shell=True, cwd=cfg.project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, errors="replace", env=env)  # stdin 一律關掉,指令才不會等輸入卡住
+            assert p.stdout is not None
+            for line in p.stdout:
+                if not quiet:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                if line.strip():
+                    tail = (tail + [line.rstrip()])[-40:]
+                    zero = zero or bool(ZERO_TESTS.search(line))
+                    some = some or bool(SOME_TESTS.search(line))
+            code = p.wait()
+        except OSError as e:
+            code, tail = 127, [f"執行不了:{e}"]
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        safe = re.sub(r"[^\w.-]+", "_", name)[:60] or "run"
+        rel = os.path.join(adf_config.STATE_REL, "results", f"{safe}-{stamp}.json")
+        k = 1
+        while os.path.exists(cfg.abs(rel)):
+            k += 1
+            rel = os.path.join(adf_config.STATE_REL, "results", f"{safe}-{stamp}-{k}.json")
+        summary = next((l for l in reversed(tail) if re.search(r"(?i)pass|ok|通過|ran \d+|fail|error|失敗", l)), tail[-1] if tail else "")
+        write(cfg.abs(rel), json.dumps({"name": name, "command": full, "commit": commit, "dirty": dirty, "started_at": started,
+                                        "ended_at": now(), "exit_code": code, "summary": summary[:300], "no_tests": zero and not some,
+                                        **({"expect_fail": True} if expect_fail else {}), "tail": tail[-15:] if code != 0 else []}, ensure_ascii=False, indent=1))
+        lock.seek(0)
+        lock.truncate()
+    print(f"結果檔:{rel}(exit {code}" + (",跑的時候工作區有還沒 commit 的改動,不能當驗收證據" if dirty else "") + ")")
+    if expect_fail:
+        if code in NOT_STARTED:
+            print(f"預期失敗,但指令執行不了(exit {code}):這不算預期的失敗。檢查指令與路徑。")
+            return 1, rel
+        if code == 0:
+            print("預期失敗,但指令沒有失敗(exit 0):改壞之後測試還是過,表示測試抓不到這個改動。")
+            return 1, rel
+        print(f"預期失敗:指令以 exit {code} 結束,符合預期。")
+        return 0, rel
+    return code, rel
+
+
+def _quote(a: str) -> str:
+    return a if re.fullmatch(r"[\w@%+=:,./-]+", a) else "'" + a.replace("'", "'\"'\"'") + "'"
+
+
+NOT_STARTED = (126, 127)  # shell 找不到指令、不能執行
+INTERPRETERS = r"(?:env\s+)?(?:python[0-9.]*|node|nodejs|bash|sh|zsh|dash|ruby|perl|php|deno|bun|pwsh)"
+BARE = re.compile(r"^\s*" + INTERPRETERS + r"(?:\s+-[A-Za-z]+)*\s*$")
+
+
+def bare_interpreter(cmd: str) -> bool:
+    """只有直譯器、沒有腳本或參數(例「python3」):跑了等於什麼都沒跑。"""
+    segs = [p_ for p_ in re.split(r"&&|\|\||;|\|", cmd or "") if not re.match(r"^\s*cd\s+\S+\s*$", p_)]
+    return bool(segs) and bool(BARE.match(segs[-1]))
+
+
+def parse_run(argv: list[str]) -> argparse.Namespace:
+    """adf run 的參數自己拆:--cmd 後面的字全部都是指令的一部分,不能丟。"""
+    name, expect, target, extra, cmd = None, False, None, [], None
+    i = 0
+    while i < len(argv):
+        t = argv[i]
+        if t == "--cmd" or t.startswith("--cmd="):
+            rest = ([t[6:]] if t.startswith("--cmd=") else []) + argv[i + 1:]
+            while rest:  # 結尾的 --name <名>、--expect-fail 是給 adf 的
+                if len(rest) >= 3 and rest[-2] == "--name":
+                    name, rest = rest[-1], rest[:-2]
+                elif rest[-1].startswith("--name=") and len(rest) > 1:
+                    name, rest = rest[-1][7:], rest[:-1]
+                elif rest[-1] == "--expect-fail" and len(rest) > 1:
+                    expect, rest = True, rest[:-1]
+                else:
+                    break
+            if not rest or not rest[0].strip():
+                sys.exit("--cmd 後面要接指令:adf run --cmd \"<指令>\" --name <名>")
+            # 第一個字本身含空白 = 加了引號的整行指令,照原樣;其餘的字逐一加引號接回去
+            cmd = " ".join([rest[0] if (len(rest) == 1 or re.search(r"\s", rest[0])) else _quote(rest[0])] + [_quote(x) for x in rest[1:]])
+            break
+        if t == "--name" and i + 1 < len(argv) and target is None:
+            name = argv[i + 1]
+            i += 2
+            continue
+        if t.startswith("--name=") and target is None:
+            name = t[7:]
+        elif t == "--expect-fail" and target is None:
+            expect = True
+        elif target is None and not t.startswith("-"):
+            target = t
+        elif target is None:
+            sys.exit(f"adf run 看不懂「{t}」。用法:adf run <名稱> [要接在指令後面的字…];或 adf run [--expect-fail] --cmd \"<指令>\" --name <名>")
+        else:
+            extra = argv[i:]
+            if extra and extra[0] == "--":
+                extra = extra[1:]
+            break
+        i += 1
+    return argparse.Namespace(cmdname="run", cmd=cmd, name=name, target=target, extra=extra, expect_fail=expect)
+
+
+def cmd_run(cfg: adf_config.Config, a: argparse.Namespace) -> int:
+    need_config(cfg)
+    if a.cmd:
+        if bare_interpreter(a.cmd):
+            print(f"✘ 指令「{a.cmd}」只有直譯器、沒有腳本或參數,跑了等於什麼都沒跑;沒有執行。整行指令請加引號:adf run --cmd \"python3 e2e/x.py\" --name <名>", file=sys.stderr)
+            return 2
+        return run_command(cfg, a.name or "adhoc", a.cmd, None, expect_fail=a.expect_fail)[0]
+    if not a.target:
+        sys.exit("用法:adf run <名稱>;或 adf run --cmd \"<指令>\" --name <名>")
+    cmds = cfg.get("commands") or {}
+    if a.target not in cmds:
+        have = "、".join(cmds) or "(沒有任何指令)"
+        sys.exit(f"設定檔 commands 裡沒有「{a.target}」;現在有:{have}。一次性的指令用 adf run --cmd \"<指令>\" --name <名>")
+    return run_command(cfg, a.name or a.target, cmds[a.target], a.extra, expect_fail=a.expect_fail)[0]
+
+
+# ---------------------------------------------------------------- 結果檔
+
+ZERO_TESTS = re.compile(r"(?i)\bran 0 tests?\b|\bno tests? (ran|found|collected|to run)\b|\bcollected 0 items\b|^# tests 0\b|\b0 tests? (ran|passed|found|total)\b|^\s*tests:?\s+0\b")
+SOME_TESTS = re.compile(r"(?i)\bran [1-9][0-9]* tests?\b|\b[1-9][0-9]* passed\b|^# pass [1-9]|\b[1-9][0-9]* tests? (ran|passed)\b")
+
+
+def noop_command(cmd: str) -> bool:
+    """跑了等於沒跑的指令:true、:、只有 echo,或結尾硬接「|| true」把失敗吃掉。"""
+    s = (cmd or "").strip()
+    if bare_interpreter(s):
+        return True
+    if re.search(r"(\|\||;)\s*(true|:|exit\s+0)\s*$", s):
+        return True
+    return all(re.match(r"^\s*(true|:|echo\b.*|exit\s+0|)\s*$", p) for p in re.split(r"&&|\|\||;|\|", s))
+
+
+def check_result_file(cfg: adf_config.Config, rel: str) -> tuple[str, dict]:
+    """結果檔能不能當證據;回 (不能用的原因,能用就是空字串;結果檔內容)。"""
+    p = cfg.abs(rel)
+    if not os.path.isfile(p):
+        return f"{rel} 不存在", {}
+    try:
+        d = json.loads(read(p))
+    except ValueError:
+        return f"{rel} 不是合法的結果檔", {}
+    if not isinstance(d, dict):
+        return f"{rel} 不是合法的結果檔", {}
+    if d.get("expect_fail"):
+        if d.get("exit_code") == 0:
+            return f"{rel} 標的是預期失敗,但那次沒有失敗(exit 0)", d
+        if d.get("exit_code") in NOT_STARTED or not isinstance(d.get("exit_code"), int):
+            return f"{rel} 標的是預期失敗,但那次指令執行不了(exit {d.get('exit_code')})", d
+    elif d.get("exit_code") != 0:
+        return f"{rel} 那次沒通過(exit {d.get('exit_code')})", d
+    if d.get("dirty") is not False:
+        return f"{rel} 跑的時候工作區有還沒 commit 的改動", d
+    if noop_command(str(d.get("command") or "")):
+        return f"{rel} 跑的是空指令(「{str(d.get('command'))[:60]}」),不管程式對不對都會過", d
+    if d.get("no_tests"):
+        return f"{rel} 那次跑了 0 個測試", d
+    c = str(d.get("commit") or "")
+    ch = changed_non_doc(cfg, c) if c else None
+    if ch is None:
+        return f"{rel} 是別的版本跑的(commit {c[:8] or '不明'}),對不上現在這一版", d
+    if ch:
+        return f"{rel} 跑完之後又改了檔({ch[0]} 等 {len(ch)} 個),要重跑", d
+    return "", d
+
+
+# ---------------------------------------------------------------- adf confirm / stamp
+
+def _spec_arg(cfg: adf_config.Config, arg: str) -> tuple[str, str]:
+    rel = os.path.relpath(os.path.abspath(arg), cfg.project)
+    if not os.path.isfile(cfg.abs(rel)):
+        sys.exit(f"找不到規格檔 {arg}")
+    return rel, read(cfg.abs(rel))
+
+
+def cmd_stamp(cfg: adf_config.Config, a: argparse.Namespace) -> int:
+    """印出報告開頭要貼的兩行;審查員與驗收員不用自己抄編號、算指紋。"""
+    need_config(cfg)
+    _, text = _spec_arg(cfg, a.spec)
+    print(f"commit:{adf_config.head(cfg.project)}\n規格指紋:{docs.fingerprint(text)}")
+    return 0
+
+
+def confirmed_parts(cfg: adf_config.Config, spec_rel: str, fp: str) -> dict | None:
+    """指紋是 fp 的那一版規格的內容(級別、這版做、邊界決定)。先看確認時留的快照,再翻 git 歷史;都沒有回 None。"""
+    try:
+        d = json.loads(read(os.path.join(cfg.state_dir, "confirm", fp + ".json")))
+        if isinstance(d, dict) and isinstance(d.get("do"), list):
+            return d
+    except (OSError, ValueError):
+        pass
+    old = spec_version(cfg, spec_rel, fp)
+    return docs.fp_parts(old) if old is not None else None
+
+
+def cmd_confirm(cfg: adf_config.Config, a: argparse.Namespace) -> int:
+    """在規格「已確認」加一行帶指紋的確認(人說了可以之後,由主對話執行)。先印出跟上次確認相比改了哪些行。"""
+    need_config(cfg)
+    rel, text = _spec_arg(cfg, a.spec)
+    fp = docs.fingerprint(text)
+    today = dt.date.today().isoformat()
+    chain, _problem = docs.confirm_chain(text)
+    cur = docs.fp_parts(text)
+    last = chain[0]["fp"] if chain else ""
+    old = confirmed_parts(cfg, rel, last) if last else None
+    ch = docs.parts_changes(old, cur) if old is not None else []
+    if not last:
+        print("這份規格還沒有確認過:這次確認的是整份「級別、這版做、邊界決定」。")
+    elif last == fp:
+        print(f"跟上次確認(指紋 {last})相比,「級別、這版做、邊界決定」沒有改。")
+    elif old is None:
+        print(f"規格跟上次確認(指紋 {last})不一樣,但找不到上次確認時的內容(沒有快照,git 歷史裡也沒有),列不出改了哪些行。請人把整份重新看過。")
+    else:
+        print(f"跟上次確認(指紋 {last})相比,改了 {docs.changes_count(ch)} 行。能拍板的人上次沒看過這些:")
+        for l in docs.changes_text(ch, 40):
+            print("  " + l)
+    if a.diff:
+        if last and last != fp:
+            print("請人確認之前,把上面這幾行原樣列給他看;他沒看過的內容不能算在這次確認裡。")
+        return 0
+    people = cfg.get("approvers") or []
+    who = (a.who or "").strip()
+    if not who or not (a.quote or "").strip():
+        sys.exit("用法:adf confirm <規格檔> --who <誰> --quote \"<原話>\";先看改了什麼:adf confirm <規格檔> --diff")
+    if people and who not in people:
+        sys.exit(f"「{who}」不在設定檔 approvers 裡(能拍板的人:{'、'.join(people)})。確認要來自能拍板的人。")
+    where = f" {a.where.strip()}" if a.where else ""
+    line = f"- {who} {today}{where}「{a.quote.strip()}」〔指紋 {fp}〕"
+    lines = text.split("\n")
+    start = next((i for i, l in enumerate(lines) if re.match(r"^##\s+已確認", l)), None)
+    if start is None:
+        lines += ([""] if lines and lines[-1].strip() else []) + ["## 已確認"]
+        start = len(lines) - 1
+    end = next((i for i in range(start + 1, len(lines)) if re.match(r"^##\s+", lines[i])), len(lines))
+    body = [l for l in lines[start + 1:end] if not re.match(r"^\s*[-*]\s*<.*>\s*$", l)]  # 範本的佔位行拿掉
+    while body and not body[-1].strip():
+        body.pop()
+    tail = lines[end:]
+    write(cfg.abs(rel), "\n".join(lines[:start + 1] + body + [line] + ([""] + tail if tail else [""])))
+    try:  # 留一份這次確認的內容,下次才列得出「改了哪些行」(規格沒 commit 也查得到)
+        write(os.path.join(cfg.state_dir, "confirm", fp + ".json"), json.dumps(cur, ensure_ascii=False))
+    except OSError:
+        pass
+    print(f"已在 {rel} 的「已確認」加一行:\n{line}\n這一行記的是現在這份「級別、這版做、邊界決定」的指紋;之後這三處有改,gate 會要求重新確認。記得 commit。")
+    return 0
+
+
+# ---------------------------------------------------------------- adf gate
+
+class Gate:
+    def __init__(self, cfg: adf_config.Config):
+        self.cfg = cfg
+        self.problems: list[tuple[str, str, str]] = []  # (第幾關, 問題, 怎麼做)
+        self.notes: list[str] = []      # 沒有保護的層
+        self.cautions: list[str] = []   # 通過時用「注意:」列出來給人看的事
+        self.commands: list[str] = []   # 證據實際跑的指令
+
+    def fail(self, k: str, what: str, how: str = "") -> None:
+        self.problems.append((k, what, how))
+
+    def caution(self, text: str) -> None:
+        if text not in self.cautions:
+            self.cautions.append(text)
+
+
+def resolve(project: str, rev: str) -> str:
+    code, out = adf_config.git(project, "rev-parse", "--verify", "--quiet", rev + "^{commit}")
+    return out.strip() if code == 0 else ""
+
+
+def is_ancestor(project: str, a: str, b: str) -> bool:
+    return adf_config.git(project, "merge-base", "--is-ancestor", a, b)[0] == 0
+
+
+def spec_first_commit(cfg: adf_config.Config, spec_rel: str) -> str:
+    code, out = adf_config.git(cfg.project, "log", "--diff-filter=A", "--format=%H", "--", spec_rel)
+    return out.split()[-1] if code == 0 and out.split() else ""
+
+
+def spec_version(cfg: adf_config.Config, spec_rel: str, fp: str) -> str | None:
+    """從 git 歷史找出指紋是 fp 的那一版規格;找不到回 None。"""
+    code, out = adf_config.git(cfg.project, "log", "--format=%H", "-n", "300", "--", spec_rel)
+    for h in out.split() if code == 0 else []:
+        c, text = adf_config.git(cfg.project, "show", f"{h}:{spec_rel}")
+        if c == 0 and docs.fingerprint(text) == fp:
+            return text
+    return None
+
+
+def diff_text(cfg: adf_config.Config, spec_rel: str, old_fp: str, new_text: str) -> str:
+    old = spec_version(cfg, spec_rel, old_fp)
+    if old is None:
+        return f"\n      (git 歷史裡找不到指紋 {old_fp} 的那一版,列不出差在哪;確認時的規格可能沒有 commit)"
+    d = docs.diff_lines(old, new_text)
+    return "".join("\n      " + l for l in d) if d else ""
+
+
+def gate_common(g: Gate, base: str | None) -> None:
+    cfg = g.cfg
+    k = "第 2 關 工作區"
+    d = [f for f in dirty_files(cfg.project) if f != adf_config.OFF_REL]
+    if d:
+        g.fail(k, f"有還沒 commit 的改動:{'、'.join(d[:5])}" + ("…" if len(d) > 5 else ""),
+               "先 commit(列出路徑,不要整包加),再跑一次 gate;是跑測試留下的暫存檔(快取、產出物)就刪掉並加進 .gitignore")
+    if cfg.off:
+        g.fail("第 9 關 開關", f"開關檔 {adf_config.OFF_REL} 存在,檢查是關著的",
+               "請人刪掉開關檔(不要把它 commit 進去);關著的期間做的東西,要人看過再決定")
+    code, out = adf_config.git(cfg.project, "-c", "core.quotepath=false", "ls-files", "-v")
+    hidden = [(l[0], l[2:]) for l in out.splitlines() if code == 0 and l[:1] and (l[0] == "S" or l[0].islower())]
+    if hidden:
+        kinds = "、".join(sorted({"skip-worktree" if t in "Ss" else "assume-unchanged" for t, _ in hidden}))
+        g.fail(k, f"有檔案被標成 {kinds}({'、'.join(f for _, f in hidden[:3])}):git 不會告訴你它改過,commit 裡的內容跟你跑測試的可能不一樣",
+               "由人執行 git update-index --no-assume-unchanged(或 --no-skip-worktree)<檔> 拿掉標記,再重新驗收")
+    if base:
+        files = changed(cfg.project, base)
+        if files is None:
+            g.fail(k, f"找不到 commit「{base}」", "--base 要給這份工作開始前的 commit")
+            return
+        globs = cfg.get("protected.no_commit") or adf_config.SECRET_GLOBS
+        bad = [f for f in files if adf_config.match_globs(f, globs)]
+        if bad:
+            g.fail(k, f"這次的改動裡有不能進 git 的檔:{'、'.join(bad)}", "把它從 git 移除,金鑰要當成已經外流、換掉")
+        if adf_config.CONFIG_REL in files:
+            keys = config_diff_keys(cfg, base)
+            g.caution(f"這版改過設定檔 {adf_config.CONFIG_REL}(變動的欄位:{'、'.join(keys) or '看不出來'})。設定檔決定 gate 查什麼,請人看一眼改得對不對。")
+    paths = cfg.get("product_paths") or []
+    if paths:
+        code, out = adf_config.git(cfg.project, "-c", "core.quotepath=false", "ls-files", "--others", "--ignored", "--exclude-standard", "--", *paths)
+        ign = [l for l in out.splitlines() if code == 0 and l.strip()
+               and not re.search(r"(^|/)(__pycache__|node_modules|\.venv|venv|dist|build|target|\.next|\.cache|coverage)(/|$)|\.py[co]$|\.log$|\.DS_Store$", l)]
+        if ign:
+            g.caution(f"product_paths 底下有被 .gitignore 蓋住、沒進 git 的檔:{'、'.join(ign[:5])}" + ("…" if len(ign) > 5 else "")
+                      + "。這裡測試會過,別人拿到的版本可能少了它。")
+
+
+def config_diff_keys(cfg: adf_config.Config, base: str) -> list[str]:
+    code, old = adf_config.git(cfg.project, "show", f"{base}:{adf_config.CONFIG_REL}")
+    try:
+        a = json.loads(old) if code == 0 else {}
+        b = json.loads(read(cfg.abs(adf_config.CONFIG_REL)))
+    except (ValueError, OSError):
+        return []
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return []
+    return sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+
+
+def gate_required(g: Gate) -> None:
+    cfg = g.cfg
+    k = "第 5 關 測試"
+    req = cfg.get("gate.required") or []
+    cmds = cfg.get("commands") or {}
+    if not req:
+        g.notes.append("沒有設定測試指令(gate.required 是空的):這一關沒有重跑任何測試。")
+        return
+    for name in req:
+        if name not in cmds:
+            g.fail(k, f"gate.required 列了「{name}」,但 commands 裡沒有這個指令", "請人在設定檔補上指令,或從 gate.required 拿掉")
+            continue
+        if noop_command(cmds[name]):
+            g.fail(k, f"「{name}」的指令是空指令(「{cmds[name][:60]}」),不管程式對不對都會過", "請人把設定檔 commands 改成真的會跑測試的指令")
+            continue
+        print(f"── 重跑 {name}:{cmds[name]}", flush=True)
+        code, rel = run_command(cfg, name, cmds[name], quiet=True)
+        d = {}
+        try:
+            d = json.loads(read(cfg.abs(rel)))
+        except (OSError, ValueError):
+            pass
+        if d.get("no_tests"):
+            g.fail(k, f"「{name}」跑了 0 個測試(結果檔 {rel})", "測試檔是不是被刪掉、清空、或指令找不到測試;修好再跑 gate")
+        elif code != 0:
+            tail = "\n      ".join(d.get("tail", [])[-6:])
+            g.fail(k, f"「{name}」沒通過(exit {code}),結果檔 {rel}" + (f"\n      {tail}" if tail else ""), "修到通過再跑 gate")
+
+
+def gate_spec(g: Gate, spec_rel: str, base_arg: str | None) -> tuple[str, str, str | None, dict]:
+    """第 3 關;回 (規格全文, 級別, base, 需求)。"""
+    cfg = g.cfg
+    text = read(cfg.abs(spec_rel))
+    k = "第 3 關 規格"
+    miss = spec_missing(text)
+    if miss:
+        g.fail(k, "規格缺:" + "、".join(miss), "照範本補上;真的不適用寫一行「不適用:<章節名>(理由)」")
+    reqs = docs.requirements(text)
+    for what, how in reqs["problems"]:
+        g.fail(k, what, how)
+    if reqs["found"] and not reqs["ids"] and not reqs["problems"]:
+        g.fail(k, "「這版做」裡沒有任何需求", "每條需求一個編號,寫成「- **R1** 內容」")
+    pend = docs.pending_lines(text)
+    if pend:
+        g.fail(k, f"規格還標著待確認(第 {'、'.join(str(n) for n, _ in pend[:6])} 行" + ("…" if len(pend) > 6 else "") + f"):「{pend[0][1][:50]}」",
+               "把這些項目列成一張表給能拍板的人一次確認;同意的拿掉標記,再跑 adf confirm 記一行。那幾個字是需求本身的內容(例:畫面上的狀態文字)時,用「」或反引號包起來")
+    tier = docs.spec_tier(text)
+    yes = [q for q, ans in docs.tier_answers(text) if ans == "會"]
+    if yes and tier and tier != "重":
+        g.fail("第 4 關 級別", f"級別是「{tier}」,但規格開頭的是非題有答「會」的:{yes[0][:30]}", "任何一題「會」就是重:級別改成「重」並回頭確認;答錯了就改答案")
+    # 指紋:現在的規格 = 最後一次確認的
+    cur = docs.fingerprint(text)
+    chain, problem = docs.confirm_chain(text)
+    how_confirm = ("先看改了哪些行:adf confirm " + _quote(spec_rel) + " --diff;原樣列給能拍板的人,他同意後執行:adf confirm "
+                   + _quote(spec_rel) + " --who <誰> --quote \"<原話>\"。級別、「這版做」、「邊界決定」只要有改就要人重新確認,沒有例外")
+    legacy = "(「已確認」裡「不改行為」那種行不算確認)" if docs.legacy_lines(text) else ""
+    if not chain:
+        g.fail(k, "「已確認」沒有帶指紋的確認行(手寫的確認行不算)" + legacy, "人確認後執行:adf confirm " + _quote(spec_rel) + " --who <誰> --quote \"<原話>\",它會加一行並記下當時規格的指紋")
+    elif problem:
+        g.fail(k, problem, how_confirm)
+    elif chain[0]["fp"] != cur:
+        g.fail(k, f"規格在最後一次確認之後改過(級別、「這版做」或「邊界決定」;確認時的指紋 {chain[0]['fp']},現在 {cur})" + legacy
+                  + diff_text(cfg, spec_rel, chain[0]["fp"], text), how_confirm)
+    # 確認紀錄:每一次確認,以及跟前一次相比改了幾行
+    g.confirm_log = []  # type: ignore[attr-defined]
+    prev_parts = None
+    for n, c in enumerate(docs.confirm_lines(text), 1):
+        parts = docs.fp_parts(text) if c["fp"] == cur else confirmed_parts(cfg, spec_rel, c["fp"])
+        note = ""
+        if n > 1:
+            note = (f"(跟上一次確認比,改了 {docs.changes_count(docs.parts_changes(prev_parts, parts))} 行)" if prev_parts and parts
+                    else "(跟上一次確認比改了幾行查不到)")
+        g.confirm_log.append(f"{n}. {docs.FP_MARK.sub('', c['line']).lstrip('- ').strip()}{note}")  # type: ignore[attr-defined]
+        prev_parts = parts
+    # base
+    first = spec_first_commit(cfg, spec_rel)
+    base = first or None
+    if base_arg:
+        b = resolve(cfg.project, base_arg)
+        if not b:
+            g.fail("第 2 關 工作區", f"找不到 --base 給的 commit「{base_arg}」", "--base 要給這份工作開始前的 commit")
+        elif first and not is_ancestor(cfg.project, b, first):
+            g.fail("第 2 關 工作區", f"--base 給的 commit({b[:10]})不在這份規格第一次 commit({first[:10]})之前,這樣會漏算這一版的改動",
+                   "--base 只能往前指(這份工作開始前的 commit);不確定就不要帶 --base")
+        else:
+            base = b
+    g.confirmed = {c["fp"] for c in chain} if chain and not problem else set()  # type: ignore[attr-defined]
+    return text, tier, base, reqs
+
+
+def gate_tier(g: Gate, tier: str, base: str | None, no_spec: bool) -> None:
+    cfg = g.cfg
+    if not base:
+        return
+    files = changed(cfg.project, base) or []
+    heavy = [f for f in files if adf_config.under_any(cfg.abs(f), cfg.project, cfg.get("heavy_paths") or [])]
+    ui = [f for f in files if adf_config.under_any(cfg.abs(f), cfg.project, cfg.get("ui_paths") or [])]
+    prod = [f for f in files if is_product(cfg, f)]
+    k = "第 4 關 級別"
+    if no_spec:
+        if len(prod) > 2:
+            g.fail(k, f"這次動了 {len(prod)} 個產品檔({'、'.join(prod[:4])}),超過「不進流程」的上限 2 個", "寫規格、標級別,照流程走")
+        if heavy:
+            g.fail(k, f"動到收錢 / 個資 / 多人同時操作的目錄({heavy[0]}),不能不進流程", "寫規格,級別標「重」")
+        if ui:
+            g.fail(k, f"動到畫面的檔({ui[0]}),使用者看得到,不能不進流程", "寫規格,級別至少標「一般」")
+        return
+    if heavy and tier != "重":
+        g.fail(k, f"這次動到 heavy_paths 底下的檔({heavy[0]}),規格的級別卻是「{tier}」", "級別改成「重」並回頭確認,補上出題、兩輪審查、故意弄壞")
+    if ui and tier == "輕":
+        g.fail(k, f"這次動到畫面的檔({ui[0]}),規格的級別卻是「輕」", "級別改成「一般」並回頭確認,補上操作審查")
+    if tier == "輕" and prod and not ui:
+        g.caution(f"級別是「輕」,而產品程式有改({prod[0]} 等 {len(prod)} 個檔)。對外行為(API 回應、指令輸出、訊息文字)有沒有變,程式看不出來;有變就該是「一般」。")
+
+
+def use_result(g: Gate, k: str, who: str, ref: str) -> bool:
+    why, d = check_result_file(g.cfg, ref)
+    if why:
+        g.fail(k, f"{who}的證據不能用:{why}", "驗收員自己用 adf run 對現在這一版重跑")
+        return False
+    cmd = str(d.get("command") or "") + ("(預期失敗)" if d.get("expect_fail") else "")
+    if cmd and cmd not in g.commands:
+        g.commands.append(cmd)
+    return True
+
+
+def digest(path: str) -> str:
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+def needs_real_run(cfg: adf_config.Config) -> bool:
+    return bool(cfg.get("has_ui") or (cfg.get("commands") or {}).get("serve"))
+
+
+REAL_RUN_HINT = ("這個專案有伺服器或畫面:一般與重級交付時,驗收表至少要有一條 [實跑](驗收員自己把它跑起來、從使用者的入口走一次)。"
+                 "設定檔 commands 沒有 e2e。建議請人補一支最小的實跑指令(commands.e2e):一支「把服務或畫面跑起來 → 做一件使用者會做的事 → 結果不對就 exit 1」的腳本,"
+                 "並把它第一個字加進允許規則;寫法範例見 README 第 4 節。沒補也能走:驗收員每次自己寫 adf run --cmd \"…\",但寫不出來或被權限拒絕就會卡在驗收表那一關。")
+
+
+def gate_acceptance(g: Gate, spec_text: str, spec_rel: str, reqs: dict, name: str) -> dict:
+    cfg = g.cfg
+    k = "第 6 關 驗收表"
+    rel = os.path.join(cfg.get("docs.acceptance"), name + ".md")
+    info = {"text": "", "strength": {}, "round": ""}
+    if not os.path.isfile(cfg.abs(rel)):
+        g.fail(k, f"找不到驗收表 {rel}", "派 acceptance 角色驗收,它會自己寫這個檔")
+        return info
+    text = read(cfg.abs(rel))
+    info["text"] = text
+    m = re.search(r"[0-9]+", docs.header(text, "輪次"))
+    info["round"] = m.group(0) if m else ""
+    c = docs.header(text, "commit")
+    full = resolve(cfg.project, docs.commit_of(c)) if c else ""
+    if not c:
+        g.fail(k, "驗收表開頭沒有「commit:」那一行", "驗收員執行 adf stamp <規格檔>,把印出來的兩行原樣貼在驗收表開頭")
+    elif not full:
+        g.fail(k, f"驗收表寫的 commit「{c}」找不到", "重新驗收")
+    else:
+        ch = changed_non_doc(cfg, full) or []
+        if ch:
+            g.fail(k, f"驗收之後又改了這些檔:{'、'.join(ch[:5])}" + ("…" if len(ch) > 5 else "") + "(文件目錄與 .adf/ 以外的任何檔都算,含測試與設定檔)",
+                   "對現在這一版重新驗收")
+    # 指紋:驗收時的規格 = 現在的
+    cur = docs.fingerprint(spec_text)
+    afp = re.search(r"[0-9a-f]{%d}" % docs.FP_LEN, docs.header(text, "規格指紋"))
+    if not afp:
+        g.fail(k, "驗收表開頭沒有「規格指紋:」那一行", "驗收員執行 adf stamp <規格檔>,把印出來的兩行原樣貼在驗收表開頭")
+    elif afp.group(0) != cur and afp.group(0) not in getattr(g, "confirmed", set()):
+        g.fail(k, f"驗收之後規格改過(驗收時的指紋 {afp.group(0)},現在 {cur}):驗的已經不是現在這份需求"
+                  + diff_text(cfg, spec_rel, afp.group(0), spec_text), "對現在的規格重新驗收")
+
+    all_rows, unknown = docs.table_rows(text)
+    rrows = [r for r in all_rows if r["id"].startswith("R")]
+    if not rrows:
+        g.fail(k, "驗收表裡沒有「R / 需求 / 證據 / 結果」的表格", "照驗收角色的固定格式寫")
+        return info
+    for u in unknown:
+        g.fail(k, f"認不得這一列的編號:「{u}」", "第一格寫規格的編號(例 R3);認不得的列不會被當成沒事")
+    order = ["過", "?", "無法驗", "不過"]
+    rows: dict[str, dict] = {}
+    for r in rrows:
+        if len(r["ids"]) > 1:
+            g.fail(k, f"一列只能寫一條需求,這一列寫了 {'、'.join(r['ids'])}", "拆成一條一列,各寫各的證據")
+        if r["id"] in rows:
+            g.fail(k, f"{r['id']} 在驗收表裡有 {sum(1 for x in rrows if x['id'] == r['id'])} 列", "一條需求一列;這裡以最差的那一列為準")
+            if order.index(docs.verdict(r["result"])) < order.index(docs.verdict(rows[r["id"]]["result"])):
+                continue
+        rows[r["id"]] = r
+    want = reqs["ids"]
+    known = set(want) | set(reqs["deleted"])
+    for r in rows:
+        if r not in known:
+            g.fail(k, f"{r} 在驗收表裡,但規格沒有這一條", "驗收表的編號要跟規格「這版做」的一樣")
+    # 結論行的條數要跟表格實際的一樣(只算規格要驗的那幾條)
+    concl = docs.header(text, "結論")
+    said = [re.search(p_, concl) for p_ in (r"(?<!不)過\s*([0-9]+)", r"不過\s*([0-9]+)", r"無法驗\s*([0-9]+)")]
+    count = lambda ids: [sum(1 for r in ids if r in rows and docs.verdict(rows[r]["result"]) == v) for v in ("過", "不過", "無法驗")]  # noqa: E731
+    real = count(want)
+    # 已刪除的需求列不列都可以,所以結論的條數算不算它都接受
+    if not all(said) or [int(m.group(1)) for m in said] not in (real, count(want + reqs["deleted"])):
+        g.fail(k, f"驗收表結論寫的條數(「{concl or '沒寫'}」)跟表格實際的(過 {real[0]}、不過 {real[1]}、無法驗 {real[2]})不一樣",
+               "結論那一行寫成「結論:過 N、不過 N、無法驗 N(共 N 條)」,數字照表格算")
+    shots = os.path.normpath(os.path.join(cfg.get("docs.acceptance"), name + "-shots"))
+    cache: dict = {}
+
+    def borrowed() -> dict:
+        """驗收截圖目錄以外、文件目錄裡的圖檔:內容雜湊 → 路徑。"""
+        if "m" not in cache:
+            cache["m"] = {}
+            for top in {cfg.get("docs.reviews"), cfg.get("docs.acceptance"), cfg.get("docs.specs")}:
+                for root, _dirs, files in os.walk(cfg.abs(top)):
+                    rel_root = os.path.normpath(os.path.relpath(root, cfg.project))
+                    if rel_root == shots or rel_root.startswith(shots + os.sep):
+                        continue
+                    for f in files:
+                        if docs.IMAGE.fullmatch(f) or os.path.splitext(f)[1].lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+                            cache["m"].setdefault(digest(os.path.join(root, f)), os.path.join(rel_root, f))
+        return cache["m"]
+
+    for r in want:
+        row = rows.get(r)
+        if row is None:
+            g.fail(k, f"{r} 不在驗收表裡", "每條需求都要有一列")
+            continue
+        v = docs.verdict(row["result"])
+        if v == "?":
+            g.fail(k, f"{r} 的結果格只能寫 過 / 不過 / 無法驗,現在是「{docs.strip_marks(row['result'])[:20]}」", "三選一,不加其他字;要加註寫在證據欄")
+        elif v != "過":
+            if not docs.exception_ok(spec_text, r, cfg.get("approvers") or ["負責人"]):
+                g.fail(k, f"{r} 是「{v}」", f"退回修到過;或請能拍板的人同意例外,在規格「已確認」記一行「例外:{r} …,<誰> <日期>「原話」」(三樣都要有)")
+        else:
+            tag = docs.evidence_tag(row["evidence"])
+            if not tag:
+                g.fail(k, f"{r} 判「過」但證據沒有以 {' '.join(TAGS)} 其中一個開頭", "證據欄第一個字就標強度,前面不要有別的字")
+                continue
+            info["strength"][tag] = info["strength"].get(tag, 0) + 1
+            refs = docs.RESULT_REF.findall(row["evidence"])
+            if tag in ("[實跑]", "[單元]") and not refs:
+                g.fail(k, f"{r} 標 {tag} 但沒有寫結果檔路徑(.adf/results/….json)", "用 adf run 跑,把它印的結果檔完整路徑寫進證據欄")
+            for ref in refs:
+                use_result(g, k, r + " ", ref)
+            if tag == "[截圖]":
+                imgs = docs.IMAGE.findall(docs.strip_marks(row["evidence"]))
+                if not imgs:
+                    g.fail(k, f"{r} 標 [截圖] 但沒有寫圖檔路徑", "證據欄寫截圖檔的路徑(從專案根目錄算起)")
+                for img in imgs:
+                    if not os.path.isfile(cfg.abs(img)):
+                        g.fail(k, f"{r} 的截圖檔不存在:{img}", "路徑從專案根目錄算起;沒有截圖就不能標 [截圖]")
+                    elif not os.path.normpath(img).startswith(shots + os.sep):
+                        g.fail(k, f"{r} 的截圖 {img} 不在驗收自己的截圖目錄 {shots}/ 底下(別人留下的截圖不算證據)",
+                               f"驗收員自己操作、自己截圖,存到 {shots}/;自己開不了畫面就改用有結果檔的證據,或判「無法驗」")
+                    elif digest(cfg.abs(img)) in borrowed():
+                        g.fail(k, f"{r} 的截圖 {img} 跟 {borrowed()[digest(cfg.abs(img))]} 一模一樣(是複製來的,不是驗收員自己截的)",
+                               "驗收員自己操作、自己截圖;自己開不了畫面就改用有結果檔的證據,或判「無法驗」")
+    # 有伺服器或畫面的專案:一般與重級至少一條是從使用者入口實際走過的
+    if needs_real_run(cfg) and docs.spec_tier(spec_text) in ("一般", "重") and any(info["strength"].values()) \
+            and not info["strength"].get("[實跑]") and not docs.exception_ok(spec_text, "實跑", cfg.get("approvers") or ["負責人"]):
+        g.fail(k, "這個專案有伺服器或畫面,而驗收表判「過」的證據裡一條 [實跑] 都沒有(只有截圖、單元測試或讀程式)",
+               "驗收員把服務或畫面實際跑起來、從使用者的入口走一次:" + ("adf run e2e" if (cfg.get("commands") or {}).get("e2e") else "adf run --cmd \"<做這件事、結果不對就 exit 1 的指令>\" --name e2e")
+               + ",把結果檔寫進對應那一條,標 [實跑]。這版真的沒有東西可以跑(只改文件)或環境做不到:請能拍板的人同意,在規格「已確認」記一行「例外:實跑 <原因>,<誰> <日期>「原話」」")
+    if not re.search(r"(?m)^##\s+這版仰賴但沒驗的假設", text):
+        g.fail(k, "驗收表沒有「## 這版仰賴但沒驗的假設」一節", "沒有也要寫「無」")
+    return info
+
+
+def after_review_line(g: Gate, acc_text: str, review_commit: str) -> str:
+    """驗收表「審查後的修正:<commit>;怎麼驗:…;結果檔:…」那一行夠不夠格;夠回空字串,不夠回原因。"""
+    cfg = g.cfg
+    lines = docs.fixed_line(acc_text, "審查後的修正")
+    if not lines:
+        return "驗收表沒有「審查後的修正:…」那一行(要在行首;句子裡提到那幾個字不算)"
+    why = ""
+    for l in lines:
+        m = re.match(r"^\s*([0-9a-f]{7,40})(?![0-9a-zA-Z])", l)
+        fix = resolve(cfg.project, m.group(1)) if m else ""
+        refs = docs.RESULT_REF.findall(l)
+        how = re.search(r"怎麼驗\s*[::]\s*([^;;]{2,})", l)
+        if not fix:
+            why = "那一行冒號後面要先寫修正的 commit 編號,而且要找得到"
+        elif not (is_ancestor(cfg.project, review_commit, fix) and fix != review_commit and is_ancestor(cfg.project, fix, "HEAD")):
+            why = f"那一行寫的 commit({fix[:10]})不是審查之後、現在這一版以前的 commit"
+        elif not how:
+            why = "那一行沒有「怎麼驗:<做了什麼>」"
+        elif not refs:
+            why = "那一行沒有「結果檔:.adf/results/….json」"
+        else:
+            bad = next((w for w in (check_result_file(cfg, r)[0] for r in refs) if w), "")
+            if not bad:
+                for r in refs:
+                    use_result(g, "第 7 關 操作審查", "審查後的修正", r)
+                return ""
+            why = "那一行的結果檔不能用:" + bad
+    return why
+
+
+def gate_reviews(g: Gate, spec_text: str, name: str, tier: str, acc_text: str) -> int:
+    cfg = g.cfg
+    k = "第 7 關 操作審查"
+    files = []
+    for p in glob.glob(os.path.join(glob.escape(cfg.abs(cfg.get("docs.reviews"))), glob.escape(name) + "-r*.md")):
+        m = re.search(r"-r([0-9]+)\.md$", p)
+        if m:
+            files.append((int(m.group(1)), p))
+    files.sort()
+    if not files:
+        g.fail(k, f"找不到審查報告 {cfg.get('docs.reviews')}/{name}-r1.md", "派 reviewer 角色實際操作審查,它會自己寫報告")
+        return 0
+    fmt = "報告開頭要有固定欄位:結論、commit、輪次、擋下:<數字>、該修:<數字>、擋下類別:<每個擋下項一個,用;分開;沒有寫 無>"
+    infos = [(n, docs.review_info(read(p))) for n, p in files]
+    cats: dict[str, int] = {}
+    for n, r in infos:
+        last = n == infos[-1][0]
+        if r["blocked"] is None:
+            if last or not r["ok"]:
+                g.fail(k, f"第 {n} 輪審查報告沒有「擋下:<數字>」那一行", fmt)
+            continue
+        if len(r["cats"]) != r["blocked"]:
+            g.fail(k, f"第 {n} 輪審查寫擋下 {r['blocked']} 項,「擋下類別:」卻有 {len(r['cats'])} 個", "每個擋下項一個類別,用;分開;沒有這一欄就數不出同一類問題被擋了幾次")
+        for c in set(r["cats"][:r["blocked"]] if r["blocked"] else []):
+            cats[c] = cats.get(c, 0) + 1
+        if not last:
+            continue
+        if r["ok"] and r["not_reviewed"]:
+            g.fail(k, f"最後一輪審查(第 {n} 輪)的結論是「{r['conclusion'][:40]}」:沒審成不能算可以上", "把測試環境或工具弄好,派新的審查員實際操作一次")
+        elif r["ok"] and r["blocked"]:
+            g.fail(k, f"最後一輪審查(第 {n} 輪)寫擋下 {r['blocked']} 項,結論卻是「可以上」", "有擋下項就是不能上;修完派新的審查員再審")
+        if r["ok"] and r["body_items"] != r["blocked"]:
+            g.fail(k, f"最後一輪審查(第 {n} 輪)開頭寫擋下 {r['blocked']} 項,內文列了 {r['body_items']} 個擋下項", "兩邊要一樣;有擋下項結論就是不能上")
+    n, r = infos[-1]
+    if not r["ok"]:
+        g.fail(k, f"最後一輪審查(第 {n} 輪)的結論是「{r['conclusion'] or '沒寫'}」",
+               "把擋下與該修的項目交回 implementer 修,修完派新的審查員再審(不給上一輪報告)" if not r["not_reviewed"]
+               else "這一輪沒有審成:把測試環境或工具弄好(有伺服器或畫面的專案看 README 第 4 節的允許規則),再派新的審查員")
+    if not r["commit"]:
+        g.fail(k, "審查報告開頭沒有「commit:」那一行", "審查員執行 adf stamp <規格檔>,把印出來的 commit 那一行貼在報告開頭")
+    else:
+        rc = resolve(cfg.project, docs.commit_of(r["commit"]))
+        ch = product_changed(cfg, rc) if rc else None
+        if ch is None:
+            g.fail(k, f"審查報告寫的 commit「{r['commit']}」找不到", "重新審查")
+        elif ch:
+            what = f"最後一輪審查之後產品程式又改了({ch[0]} 等 {len(ch)} 個檔)"
+            if tier == "重":
+                g.fail(k, what + ";重級不接受用一行說明帶過", "派新的審查員(不給前面的報告)再審一輪")
+            else:
+                why = after_review_line(g, acc_text, rc)
+                if why:
+                    g.fail(k, what + ";" + why,
+                           "再審一輪;或由驗收員對這些修正實跑,並在驗收表寫一行「審查後的修正:<修正的 commit 編號>;怎麼驗:<做了什麼、看到什麼>;結果檔:<.adf/results/….json>」")
+    if r["ok"] and r["body_len"] < 300:
+        g.caution(f"最後一輪審查報告的內文很短({r['body_len']} 個字),看不出走過哪些路徑;請人看一眼。")
+    again = [c for c, v in cats.items() if v >= 3]
+    if again and "第 3 次同類擋下,已討論" not in spec_text:
+        g.fail(k, f"同一類問題已經被擋 3 次:{'、'.join(again)}",
+               "不准再補第 4 次。把三次的問題並排列給能拍板的人,討論做法要不要換;討論後在規格記一行「第 3 次同類擋下,已討論:<誰、何時、結論>」")
+    if tier == "重":
+        if len(files) < 2:
+            g.fail("第 8 關 重級", "重級至少要兩輪操作審查,現在只有 1 輪", "修完後派新的審查員(不給第一輪報告)再走一輪")
+        else:
+            norm = lambda s: re.sub(r"\s+", "", s)  # noqa: E731
+            same = [m for m, x in infos[:-1] if norm(x["body"]) == norm(r["body"])]
+            if same:
+                g.fail("第 8 關 重級", f"第 {n} 輪審查報告的內文跟第 {same[0]} 輪一模一樣", "每一輪要由新的審查員自己走一遍、自己寫")
+    return len(files)
+
+
+def gate_heavy(g: Gate, spec_text: str, name: str, acc_text: str) -> None:
+    cfg = g.cfg
+    k = "第 8 關 重級"
+    rel = os.path.join(cfg.get("docs.specs"), name + ".must-test.md")
+    people = cfg.get("approvers") or ["負責人"]
+    if not os.path.isfile(cfg.abs(rel)):
+        g.fail(k, f"找不到出題清單 {rel}", "重級開工前要先派 examiner 只看規格出題")
+    else:
+        mt_text = read(cfg.abs(rel))
+        mt = docs.must_tests(mt_text)
+        cur = docs.fingerprint(spec_text)
+        mfp = re.search(r"[0-9a-f]{%d}" % docs.FP_LEN, docs.header(mt_text, "規格指紋"))
+        update = "請出題角色照現在的規格更新清單(把改了哪些行給它),並把清單開頭的「規格指紋:」換成現在的"
+        if not mfp:
+            g.caution(f"出題清單沒有記它是對著哪一版規格出的(開頭沒有「規格指紋:」);規格在出題之後有沒有改,這裡看不出來。{update}。")
+        elif mfp.group(0) != cur and mfp.group(0) not in getattr(g, "confirmed", set()):
+            was = confirmed_parts(cfg, os.path.join(cfg.get("docs.specs"), name + ".md"), mfp.group(0))
+            n = f"之間改了 {docs.changes_count(docs.parts_changes(was, docs.fp_parts(spec_text)))} 行" if was else "之間改了幾行查不到"
+            g.caution(f"出題清單是對著舊的規格出的(指紋 {mfp.group(0)},現在 {cur};{n}):新增或改過的需求可能沒有對應的 T。{update}。")
+        for what, how in mt["problems"]:
+            g.fail(k, what, how)
+        ts = mt["ids"]
+        if not ts and not mt["problems"]:
+            g.fail(k, "出題清單裡沒有「- **T1** …」這種編號", "每個一定要測的情況一個編號")
+        got = docs.t_verdicts(acc_text)
+        miss = [t for t in ts if t not in got]
+        if miss:
+            g.fail(k, f"驗收表沒有核對這些出題:{'、'.join(miss[:8])}" + ("…" if len(miss) > 8 else ""),
+                   "驗收員要拿出題清單逐條核對,一行一條寫成「T1:過 / 不過 / 無法驗 — 證據」")
+        for t in ts:
+            if got.get(t, "過") != "過" and not docs.exception_ok(spec_text, t, people):
+                g.fail(k, f"{t} 是「{got[t] if got[t] != '?' else '看不懂的結果'}」", f"退回補測試到過;或請能拍板的人同意例外,在規格「已確認」記一行「例外:{t} …,<誰> <日期>「原話」」")
+    fmt = "驗收員對最重要的一條需求故意弄壞一次,寫一行「改壞:<改了什麼> → <哪個測試失敗>;結果檔:<.adf/results/….json>」。那一次要這樣跑:把「在專案外的複本裡改壞 → 跑同一支測試」寫成一支腳本(測試失敗時腳本也以非 0 結束),然後 adf run --expect-fail --cmd \"sh .adf/mutate.sh\" --name mutate;--expect-fail 的意思是指令失敗才算數,結果檔會記下來"
+    lines = docs.fixed_line(acc_text, "改壞")
+    if not lines:
+        g.fail(k, "驗收表沒有「改壞:…」的紀錄", fmt)
+    else:
+        why = "「改壞:」那一行沒有結果檔"
+        for l in lines:
+            refs = docs.RESULT_REF.findall(l)
+            desc = docs.RESULT_REF.sub("", re.split(r"結果檔", l)[0])
+            if refs and len(re.sub(r"\s", "", desc)) < 8:
+                why = "「改壞:」那一行沒有寫改了什麼、哪個測試失敗"
+            elif refs:
+                bad = next((w for w in (check_result_file(cfg, r)[0] for r in refs) if w), "")
+                if not bad:
+                    for r in refs:
+                        use_result(g, k, "改壞", r)
+                    why = ""
+                    break
+                why = "「改壞:」那一行的結果檔不能用:" + bad
+        if why:
+            g.fail(k, why, fmt)
+
+
+def last_passed_ancestor(cfg: adf_config.Config) -> str:
+    """HEAD 以前(不含 HEAD)最近一個有 gate 通過紀錄的 commit;沒有回空字串。"""
+    code, out = adf_config.git(cfg.project, "rev-list", "-n", "200", "HEAD")
+    for h in (out.split()[1:] if code == 0 else []):
+        if os.path.isfile(os.path.join(cfg.state_dir, "gate", h + ".json")):
+            return h
+    return ""
+
+
+BAD_RESULT = re.compile(r"^(?:(?P<who>.+?)的證據不能用:|「(?P<line>改壞|審查後的修正):」那一行的結果檔不能用:)(?P<file>\.adf/results/\S+)\s(?P<why>.*)$", re.S)
+
+
+def merge_problems(problems: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+    """同一個原因造成的「結果檔不能用」合成一個問題;已經有「驗收之後又改了檔」時,不再重複列每個結果檔。"""
+    changed_after = any("驗收之後又改了這些檔" in what for _k, what, _h in problems)
+    groups: dict[str, dict] = {}
+    out: list = []
+    for k, what, how in problems:
+        m = BAD_RESULT.match(what)
+        if not m:
+            out.append((k, what, how))
+            continue
+        why = m.group("why")
+        key = "又改了檔" if why.startswith("跑完之後又改了檔") else why
+        if key == "又改了檔" and changed_after:
+            continue
+        gr = groups.get(key)
+        if gr is None:
+            gr = groups[key] = {"k": k, "who": [], "files": [], "why": why}
+            out.append(gr)
+        who = (m.group("who") or m.group("line")).strip()
+        if who not in gr["who"]:
+            gr["who"].append(who)
+        if m.group("file") not in gr["files"]:
+            gr["files"].append(m.group("file"))
+    final = []
+    for it in out:
+        if isinstance(it, tuple):
+            final.append(it)
+            continue
+        files = it["files"][0] + (f" 等 {len(it['files'])} 個結果檔" if len(it["files"]) > 1 else "")
+        how = "對現在這一版重新驗收:驗收員用 adf run 重跑,驗收表換成新的結果檔"
+        if it["why"].startswith("不存在"):
+            how += "(.adf/ 被清掉或換了一台電腦,結果檔就沒了,要重跑)"
+        final.append((it["k"], f"{'、'.join(it['who'])} 的證據不能用:{files} {it['why']}", how))
+    return final
+
+
+def cmd_gate(cfg: adf_config.Config, a: argparse.Namespace) -> int:
+    if cfg.status == "missing":
+        need_config(cfg)
+    g = Gate(cfg)
+    if cfg.status == "broken":
+        print(f"✘ 第 1 關 設定檔:{adf_config.CONFIG_REL} 讀不懂:{cfg.error}\n  → 請人修好這個檔。設定檔壞掉時 gate 一律不放行。")
+        return 1
+    if not adf_config.is_git_repo(cfg.project):
+        print("✘ 這個專案不是 git repo;把關要靠 commit。請先 git init 並做第一個 commit。")
+        return 1
+    head_commit = adf_config.head(cfg.project)
+    tier, rounds, info, name = "", 0, {"strength": {}, "round": ""}, ""
+    if a.no_spec is not None:
+        if len(a.no_spec.strip()) < 4:
+            sys.exit(f"--no-spec 的理由至少要 4 個字(現在是「{a.no_spec.strip()}」,{len(a.no_spec.strip())} 個字):寫清楚改了什麼,例 --no-spec \"改註解裡的錯字\"")
+        k = "第 2 關 工作區"
+        base = None
+        if a.base:
+            b = resolve(cfg.project, a.base)
+            if not b:
+                g.fail(k, f"找不到 --base 給的 commit「{a.base}」", "--base 要給這次小修開始前的 commit")
+            elif b == head_commit or not is_ancestor(cfg.project, b, head_commit):
+                g.fail(k, f"--base 給的 commit({b[:10]})就是現在這一版、或不在它之前:這樣什麼改動都算不到", "--base 要給這次小修開始前的 commit;不確定就不要帶")
+            else:
+                base = b
+        else:
+            base = last_passed_ancestor(cfg)
+            if not base:  # 通過紀錄在 .adf/ 裡、不進 git,換一台電腦就沒有:改從最近一次動到驗收表的 commit 算起
+                code, out = adf_config.git(cfg.project, "log", "-n", "1", "--format=%H", "HEAD~1", "--", cfg.get("docs.acceptance"))
+                base = out.strip() if code == 0 else ""
+            if not base:
+                base = resolve(cfg.project, "HEAD~1")
+                g.caution("找不到上一次 gate 通過或驗收的 commit,只比了最後一個 commit(HEAD~1..HEAD);更早的改動沒有算進來。小修分成好幾個 commit 時,用 --base <開始改之前的 commit>。")
+        if base:
+            code, out = adf_config.git(cfg.project, "rev-list", "--count", f"{base}..HEAD")
+            g.caution(f"不進流程:算的是 {base[:10]}..HEAD 這 {out.strip() or '?'} 個 commit。使用者看得到的行為(文字、回應、輸出)有沒有變,程式看不出來;有變就要寫規格、走一般級。")
+        gate_common(g, base)
+        gate_tier(g, "", base, True)
+        tier = "不進流程"
+    else:
+        if not a.spec:
+            sys.exit("用法:adf gate <規格檔> [--base <commit>];小修用 adf gate --no-spec \"<理由>\"")
+        spec_rel, _ = _spec_arg(cfg, a.spec)
+        name = os.path.basename(spec_rel)[:-3] if spec_rel.endswith(".md") else os.path.basename(spec_rel)
+        spec_text, tier, base, reqs = gate_spec(g, spec_rel, a.base)
+        gate_common(g, base)
+        gate_tier(g, tier, base, False)
+        info = gate_acceptance(g, spec_text, spec_rel, reqs, name)
+        if tier in ("一般", "重"):
+            rounds = gate_reviews(g, spec_text, name, tier, info["text"])
+        if tier == "重":
+            gate_heavy(g, spec_text, name, info["text"])
+    if not any(p[0].startswith("第 2 關") for p in g.problems):
+        gate_required(g)
+
+    g.problems = merge_problems(g.problems)
+    ov = load_override(cfg, head_commit) if g.problems else None
+    if g.problems:
+        print(f"\n✘ gate 沒過({len(g.problems)} 個問題):")
+        for k, what, how in g.problems:
+            print(f"  [{k}] {what}" + (f"\n      → {how}" if how else ""))
+        if not ov:
+            print("\n照上面改完再跑一次。能拍板的人決定照樣交付時,由人在 Claude Code 以外的終端機執行:\n  "
+                  + human(cfg, "override", '"<理由>"'))
+            return 1
+        print(f"\n人工放行:{ov['reason']}({ov['time']})。這張放行只對這個 commit 有效,現在用掉了。")
+        ov["used"] = True
+        write(os.path.join(cfg.state_dir, "override.json"), json.dumps(ov, ensure_ascii=False))
+        append(os.path.join(cfg.state_dir, "override.log"), f"{now()}\t用掉\t{head_commit}\t{ov['reason']}")
+    st = info["strength"]
+    print("\n✔ 可以交付" + ("(人工放行)" if g.problems else "") + f":commit {head_commit[:10]},級別 {tier}")
+    if a.no_spec is None:
+        print("  證據強度:" + "、".join(f"{t.strip('[]')} {st.get(t, 0)}" for t in TAGS)
+              + (f"。只讀程式的有 {st.get('[讀碼]', 0)} 條。" if st.get("[讀碼]") else ""))
+        heavy = os.path.isfile(cfg.abs(os.path.join(cfg.get("docs.specs"), name + ".must-test.md")))
+        print(f"  這一版派工:出題 {'1' if heavy else '0'}、操作審查 {rounds} 輪、驗收第 {info['round'] or '1'} 次(實作與重修的次數這裡算不到)")
+        for c in g.commands:
+            print(f"  證據實際跑的指令:{c[:200]}")
+        log = getattr(g, "confirm_log", [])
+        if log:
+            print("  確認紀錄(每一行都應該是能拍板的人說過的話;確認之間改的內容他要看過):")
+            for l in log:
+                print("    " + l[:300])
+    for c in g.cautions:
+        print("  注意:" + c)
+    for n in g.notes + cfg.unprotected():
+        print("  沒有保護的層:" + n)
+    print("  這個結果只代表格式與紀錄對得上;驗收表與審查報告寫的內容是不是真的,程式看不出來,請人看一眼。")
+    if cfg.get("commands", {}).get("deploy"):
+        print(f"  部署:先得到 {'、'.join(cfg.deploy_approvers())} 當次同意,再執行 adf deploy。之後再有任何 commit(含文件),要重跑 gate 才能部署。")
+    write(os.path.join(cfg.state_dir, "gate", head_commit + ".json"),
+          json.dumps({"commit": head_commit, "spec": a.spec, "tier": tier, "time": now(), "override": bool(g.problems),
+                      "strength": st}, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------- override / deploy
+
+def load_override(cfg: adf_config.Config, head_commit: str) -> dict | None:
+    try:
+        d = json.loads(read(os.path.join(cfg.state_dir, "override.json")))
+    except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) and d.get("commit") == head_commit and not d.get("used") else None
+
+
+def cmd_override(cfg: adf_config.Config, a: argparse.Namespace) -> int:
+    need_config(cfg)
+    reason = " ".join(a.reason).strip()
+    if len(reason) < 4:
+        sys.exit("要寫理由:adf override \"<理由>\"")
+    c = adf_config.head(cfg.project)
+    if not c:
+        sys.exit("找不到目前的 commit")
+    write(os.path.join(cfg.state_dir, "override.json"), json.dumps({"commit": c, "reason": reason, "time": now(), "used": False}, ensure_ascii=False))
+    append(os.path.join(cfg.state_dir, "override.log"), f"{now()}\t放行\t{c}\t{reason}")
+    print(f"已記下一次人工放行(commit {c[:10]})。下一次 adf gate 沒過時會用掉它;commit 變了就失效。")
+    return 0
+
+
+def cmd_deploy(cfg: adf_config.Config, a: argparse.Namespace) -> int:
+    need_config(cfg)
+    cmd = (cfg.get("commands") or {}).get("deploy")
+    if not cmd:
+        print("這個專案沒有設定部署指令(commands.deploy)。流程到「可以交付」為止;部署這一層沒有保護。")
+        return 1
+    c = adf_config.head(cfg.project)
+    if dirty_files(cfg.project):
+        print("✘ 工作區有還沒 commit 的改動;部署的要是過了 gate 的那個 commit。")
+        return 1
+    if not os.path.isfile(os.path.join(cfg.state_dir, "gate", c + ".json")):
+        print(f"✘ 目前的 commit({c[:10]})沒有 gate 通過紀錄。先跑 adf gate <規格檔>。")
+        return 1
+    if a.dry_run:
+        print(f"可以部署(--dry-run,沒有執行):{cmd}")
+        return 0
+    print(f"── 部署:{cmd}", flush=True)
+    code = subprocess.call(cmd, shell=True, cwd=cfg.project)
+    append(os.path.join(cfg.state_dir, "deploy.log"), f"{now()}\t{c}\texit {code}")
+    print(f"部署指令結束(exit {code})。" + ("" if code == 0 else "沒有成功,先看上面的輸出,不要直接重試第二次以上。"))
+    return code
+
+
+# ---------------------------------------------------------------- doctor
+
+def cmd_doctor(cfg: adf_config.Config, a: argparse.Namespace) -> int:
+    print(f"專案:{cfg.project}")
+    if cfg.status == "missing":
+        print("狀態:還沒設定,目前沒有任何檢查在跑。請在 Claude Code 裡打 /agent-dev-flow:setup")
+        return 0
+    if cfg.status == "broken":
+        print(f"狀態:設定檔讀不懂:{cfg.error}\n      只有不需要設定的檢查在跑;adf gate 不會放行。")
+    else:
+        print("狀態:已設定")
+    if cfg.off:
+        print(f"開關:{adf_config.OFF_REL} 存在 → 所有檢查都關著")
+    counts: dict[str, int] = {}
+    try:
+        for l in read(os.path.join(cfg.state_dir, "hook.log")).splitlines():
+            parts = l.split("\t")
+            if len(parts) >= 2:
+                counts[parts[1]] = counts.get(parts[1], 0) + 1
+    except OSError:
+        pass
+    print("\nhook(每次動手前的檢查):")
+    for h, (on, why) in cfg.hooks().items():
+        print(f"  {h:<4}{'開' if on else '關'}  {adf_config.HOOK_NAMES[h]}" + (f"({why})" if why else "")
+              + (f"  擋過 {counts[h]} 次" if counts.get(h) else ""))
+    if counts.get("內部錯誤"):
+        print(f"  hook 內部錯誤 {counts['內部錯誤']} 次(出錯時放行;看 .adf/hook.log)")
+    if cfg.status == "ok":
+        cmds = cfg.get("commands") or {}
+        print("\n指令:" + (";".join(f"{k} = {v}" for k, v in cmds.items()) or "(沒有)"))
+        print("gate 會重跑:" + ("、".join(cfg.get("gate.required") or []) or "(沒有)"))
+        print("各角色模型:" + "、".join(f"{r} {cfg.model_for(r)}" for r in adf_config.ROLES))
+        if not cfg.get("protected.data"):
+            print("提醒:protected.data 是空的,派工訊息不會有「碰不得的資料」那一段。")
+        if looks_like_secret_in_config(cfg):
+            print("警告:設定檔裡有像金鑰的值。設定檔會進版控,不要放金鑰。")
+        ne = cfg.get("notes.enabled")
+        print("長期筆記:" + (f"開({NOTES_OFF})" if ne is True else "關(沒問過人就不會送對話文字)" if not cfg.has("notes.enabled") else "關"))
+        try:
+            for l in read(os.path.join(cfg.state_dir, "notes-hook.log")).splitlines()[-3:]:
+                print("  " + l)
+        except OSError:
+            pass
+        if adf_config.is_git_repo(cfg.project):
+            who = [adf_config.git(cfg.project, "config", k)[1].strip() for k in ("user.name", "user.email")]
+            if not all(who):
+                print("\ngit 還沒設定身分(user.name / user.email):角色 commit 會失敗。請人先執行 git config user.name \"<名字>\" 與 git config user.email \"<信箱>\"。")
+        print("\n沒有保護的層:")
+        for n in cfg.unprotected() or ["(設定上沒有缺的層)"]:
+            print("  - " + n)
+        if needs_real_run(cfg) and not (cfg.get("commands") or {}).get("e2e"):
+            print("  - " + REAL_RUN_HINT)
+        print("  - 永遠沒有保護的:主對話對人講的話有沒有查證;「誰同意了」是 agent 記的;蓄意繞過 hook;沒做過實機的部分。")
+    print(f"\n要由人執行的指令(在 Claude Code 以外的終端機):\n  {human(cfg, 'override', chr(34) + '<理由>' + chr(34))}\n  關掉全部檢查:touch {os.path.join(cfg.project, adf_config.OFF_REL)}")
+    return 0
+
+
+def looks_like_secret_in_config(cfg: adf_config.Config) -> bool:
+    from guard import looks_secret
+    try:
+        return looks_secret(read(cfg.path))
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------- second-opinion
+
+def cmd_second(cfg: adf_config.Config, a: argparse.Namespace) -> int:
+    need_config(cfg)
+    if not cfg.get("second_opinion.enabled") or not cfg.get("second_opinion.command"):
+        print("第二意見是關的(second_opinion.enabled / second_opinion.command)。這一步是選配,沒開就跳過。")
+        return 1
+    name = os.path.basename(a.spec)[:-3] if a.spec.endswith(".md") else os.path.basename(a.spec)
+    out = os.path.join(cfg.state_dir, "second-opinion", name, str(a.round))
+    if os.path.exists(os.path.join(out, "report.md")):
+        sys.exit(f"{out}/report.md 已經存在;這一輪跑過了,不覆蓋。")
+    shots = [f for f in sorted(os.listdir(a.shots)) if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))] if os.path.isdir(a.shots) else []
+    if not shots:
+        sys.exit(f"截圖目錄 {a.shots} 裡沒有圖片")
+    os.makedirs(out, exist_ok=True)
+    for f in shots:
+        shutil.copy2(os.path.join(a.shots, f), out)
+    shutil.copy2(a.spec, out)
+    prompt = (read(os.path.join(TEMPLATES, "second-opinion-prompt.md")).split("<!-- PROMPT-BEGIN -->", 1)[-1].split("<!-- PROMPT-END -->", 1)[0]
+              .replace("{規格檔名}", os.path.basename(a.spec)).replace("{截圖清單}", "、".join(shots))
+              .replace("{這版改了什麼}", read(a.changes).strip()).replace("{使用者是誰}", cfg.get("ui.users") or "(設定檔沒有寫;當成第一次用的一般人)")
+              .replace("{語言}", cfg.get("language")).strip() + "\n")
+    write(os.path.join(out, "prompt.md"), prompt)
+    if a.dry_run:
+        print(f"已產生 {out}/prompt.md(--dry-run,沒有呼叫外部指令)")
+        return 0
+    cmd = cfg.get("second_opinion.command").replace("{prompt_file}", "prompt.md").replace("{dir}", out)
+    r = subprocess.run(cmd, shell=True, cwd=out, capture_output=True, text=True)
+    write(os.path.join(out, "err.log"), r.stderr)
+    if r.returncode != 0 or not r.stdout.strip():
+        print(f"外部指令失敗(exit {r.returncode}),這一輪沒有第二意見;錯誤看 {out}/err.log")
+        return 1
+    write(os.path.join(out, "report.md"), r.stdout)
+    print(f"第二意見:{out}/report.md")
+    return 0
+
+
+# ---------------------------------------------------------------- setup
+
+SRC_DIRS = ("src", "app", "apps", "packages", "lib", "cmd", "internal", "pkg", "server", "client", "web", "backend", "frontend")
+UI_DEPS = ("react", "vue", "svelte", "next", "nuxt", "@angular/core", "solid-js", "preact", "astro")
+
+
+SERVER_FILES = ("src/server.py", "server.py", "src/app.py", "app.py", "src/main.py", "main.py", "src/server.js", "server.js", "src/index.js", "index.js",
+                "src/app.js", "app.js", "server.mjs", "main.go", "cmd/server/main.go")
+SERVER_HINT = re.compile(r"HTTPServer|http\.server|socketserver|serve_forever|flask|fastapi|uvicorn|aiohttp|tornado|\.listen\(|ListenAndServe|createServer")
+E2E_RUNNERS = {".sh": "sh", ".py": "python3", ".js": "node", ".mjs": "node"}
+
+
+def detect(project: str) -> dict:
+    """看專案猜設定。不讀金鑰類的檔(只看檔名)。"""
+    out: dict = {"commands": {}, "found": {}}
+    ex = lambda *p: os.path.exists(os.path.join(project, *p))  # noqa: E731
+    sample = ""
+    for fn in ("CLAUDE.md", "README.md", "README"):
+        if ex(fn):
+            try:
+                sample += read(os.path.join(project, fn))[:20000]
+            except (OSError, UnicodeDecodeError):
+                pass
+    cjk = len(re.findall(r"[㐀-鿿]", sample))
+    if sample.strip():
+        out["language"] = "zh-TW" if cjk > max(20, len(sample) * 0.05) else "en"
+        out["found"]["language"] = "從 CLAUDE.md / README 的文字判斷"
+    else:
+        out["language"] = "zh-TW"
+        out["found"]["language"] = "沒偵測到(沒有 CLAUDE.md 與 README),先用 zh-TW"
+    out["product_paths"] = [d for d in SRC_DIRS if os.path.isdir(os.path.join(project, d))]
+    cmds = out["commands"]
+    ui = False
+    if ex("package.json"):
+        try:
+            pkg = json.loads(read(os.path.join(project, "package.json")))
+        except (OSError, ValueError):
+            pkg = {}
+        pm = "pnpm" if ex("pnpm-lock.yaml") else "yarn" if ex("yarn.lock") else "npm"
+        scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+        if "test" in scripts and "no test specified" not in str(scripts["test"]):
+            cmds["test"] = f"{pm} test"
+        for k in ("typecheck", "type-check", "tsc"):
+            if k in scripts:
+                cmds["typecheck"] = f"{pm} run {k}"
+                break
+        for k in ("start", "dev", "serve"):
+            if k in scripts:
+                cmds["serve"] = f"{pm} start" if k == "start" else f"{pm} run {k}"
+                break
+        for k in ("e2e", "test:e2e"):
+            if k in scripts:
+                cmds["e2e"] = f"{pm} run {k}"
+                break
+        deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})} if isinstance(pkg, dict) else {}
+        ui = any(d in deps for d in UI_DEPS)
+    if "e2e" not in cmds and any(ex(f) for f in ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs")):
+        cmds["e2e"] = "npx playwright test"
+    if "test" not in cmds:
+        if ex("Cargo.toml"):
+            cmds["test"] = "cargo test"
+        elif ex("go.mod"):
+            cmds["test"] = "go test ./..."
+        elif ex("Makefile") and re.search(r"(?m)^test\s*:", _safe_read(os.path.join(project, "Makefile"))):
+            cmds["test"] = "make test"
+        elif ex("pyproject.toml") or ex("pytest.ini") or ex("setup.py") or glob.glob(os.path.join(glob.escape(project), "tests", "test_*.py")) \
+                or glob.glob(os.path.join(glob.escape(project), "test_*.py")):
+            pt = "pytest" in _safe_read(os.path.join(project, "pyproject.toml")) or ex("pytest.ini")
+            cmds["test"] = "python3 -m pytest -q" if pt else ("python3 -m unittest discover -s tests" if ex("tests") else "python3 -m unittest")
+    out["ask"] = []  # 偵測不到、要問人的事
+    # 沒寫在 package.json 的啟動方式:看常見檔名裡有沒有起服務的寫法
+    if "serve" not in cmds:
+        if ex("manage.py"):
+            cmds["serve"] = "python3 manage.py runserver"
+        else:
+            for rel in SERVER_FILES:
+                if ex(rel) and SERVER_HINT.search(_safe_read(os.path.join(project, rel))):
+                    cmds["serve"] = {".py": "python3 ", ".js": "node ", ".mjs": "node ", ".go": "go run "}[os.path.splitext(rel)[1]] + rel
+                    break
+    if "serve" not in cmds:
+        out["found"]["serve"] = "沒偵測到"
+        out["ask"].append("沒偵測到啟動本機伺服器的指令。這個專案有沒有要跑起來才能用的服務(後端 API、網站)?有的話整行指令是什麼(填 commands.serve)?"
+                          "有服務的專案,審查與驗收要用 curl 打它,允許規則要有 Bash(curl:*)。")
+    # 已經有的 e2e 腳本
+    if "e2e" not in cmds:
+        scripts_ = sorted(f for f in (os.listdir(os.path.join(project, "e2e")) if os.path.isdir(os.path.join(project, "e2e")) else [])
+                          if os.path.splitext(f)[1] in E2E_RUNNERS and not f.startswith(("_", ".")))
+        if len(scripts_) == 1:
+            cmds["e2e"] = E2E_RUNNERS[os.path.splitext(scripts_[0])[1]] + " e2e/" + scripts_[0]
+        elif scripts_:
+            out["ask"].append(f"e2e/ 底下有 {len(scripts_)} 支腳本({'、'.join(scripts_[:6])}),看不出哪一支是入口。e2e 指令要填哪一行(填 commands.e2e)?")
+        else:
+            out["ask"].append("沒偵測到 e2e 指令(從使用者入口實際走一次的自動檢查)。有的話整行指令是什麼(填 commands.e2e)?"
+                              "沒有也可以;但有伺服器或畫面的專案,一般與重級交付時驗收至少要有一條實跑,建議補一支最小的(README 第 4 節有範例)。")
+    if not ui:
+        for root, dirs, files in os.walk(project):
+            dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".adf", "dist", "build", ".venv", "venv")]
+            if os.path.relpath(root, project).count(os.sep) > 3:
+                dirs[:] = []
+            if any(f.endswith((".html", ".tsx", ".jsx", ".vue", ".svelte")) for f in files):
+                ui = True
+                break
+    out["has_ui"] = ui
+    secrets = []
+    for root, dirs, files in os.walk(project):
+        dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".adf", ".venv", "venv")]
+        if os.path.relpath(root, project).count(os.sep) > 1:
+            dirs[:] = []
+        secrets += [os.path.relpath(os.path.join(root, f), project) for f in files if adf_config.match_globs(f, adf_config.SECRET_GLOBS)]
+    out["secret_files"] = secrets[:20]
+    out["gate_required"] = [k for k in ("test", "typecheck") if k in cmds]
+    out["is_git_repo"] = adf_config.is_git_repo(project)
+    out["has_commit"] = bool(adf_config.head(project))
+    for k in ("test", "typecheck", "e2e"):
+        if k not in cmds:
+            out["found"][k] = "沒偵測到"
+    if not out["product_paths"]:
+        out["found"]["product_paths"] = "沒偵測到(沒有常見的原始碼目錄名)"
+    return out
+
+
+def _safe_read(p: str) -> str:
+    try:
+        return read(p)[:50000]
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def build_config(answers: dict, det: dict) -> dict:
+    """設定指令問到的答案 + 偵測結果 → 設定檔內容。沒問到的欄位不寫(照「缺欄位」的規則處理)。"""
+    cfg: dict = {"version": 1}
+    cfg["language"] = answers.get("language") or det["language"]
+    cfg["approvers"] = answers.get("approvers") or ["負責人"]
+    if answers.get("deploy_approvers"):
+        cfg["deploy_approvers"] = answers["deploy_approvers"]
+    pp = answers["product_paths"] if "product_paths" in answers else det["product_paths"]
+    if pp:
+        cfg["product_paths"] = pp
+    for k in ("ui_paths", "heavy_paths", "outbound_tools", "blocked_commands"):
+        if answers.get(k):
+            cfg[k] = answers[k]
+    cmds = dict(det["commands"])
+    cmds.update(answers.get("commands") or {})
+    cmds = {k: v for k, v in cmds.items() if isinstance(v, str) and v.strip() and v.strip() not in ("沒有", "手動", "無")}
+    cfg["commands"] = cmds
+    cfg["gate"] = {"required": answers.get("gate_required") if "gate_required" in answers else [k for k in ("test", "typecheck") if k in cmds]}
+    cfg["has_ui"] = answers["has_ui"] if "has_ui" in answers else det["has_ui"]
+    if answers.get("ui"):
+        cfg["ui"] = answers["ui"]
+    prot = {k: v for k, v in (answers.get("protected") or {}).items() if v}
+    if prot:
+        base = adf_config.DEFAULTS["protected"]
+        for k in ("no_read", "no_commit", "subagent_no_edit"):
+            if k in prot:
+                prot[k] = list(dict.fromkeys(base[k] + prot[k]))
+        cfg["protected"] = prot
+    cfg["models"] = answers.get("models") or {"implementer": "opus", "acceptance": "opus", "researcher": "fable",
+                                              "examiner": "inherit", "reviewer": "inherit"}
+    # 設定指令建立的設定檔:長期筆記沒回答也是開(設定指令會先講明用量與送出的內容)。
+    # 舊設定檔完全沒有這個欄位時仍當關(見 adf_config),--merge 也不會替人補上。
+    notes = dict(answers["notes"]) if isinstance(answers.get("notes"), dict) else {}
+    notes.setdefault("enabled", True)
+    cfg["notes"] = notes
+    if answers.get("second_opinion"):
+        cfg["second_opinion"] = answers["second_opinion"]
+    return cfg
+
+
+def claude_block(cfg: adf_config.Config) -> str:
+    t = read(os.path.join(TEMPLATES, "claude-block.md"))
+    for k, v in {"{approvers}": "、".join(cfg.get("approvers") or ["負責人"]), "{deploy_approvers}": "、".join(cfg.deploy_approvers()),
+                 "{language}": cfg.get("language"), "{specs}": cfg.get("docs.specs"), "{notes}": cfg.get("notes.memory_dir")}.items():
+        t = t.replace(k, v)
+    return BEGIN + "\n" + t.strip() + "\n" + END
+
+
+def put_block(text: str, block: str) -> str:
+    """只換標記之間那一段;沒有就加在最後。其他內容不動。"""
+    if BEGIN in text and END in text.split(BEGIN, 1)[1]:
+        pre, rest = text.split(BEGIN, 1)
+        return pre + block + rest.split(END, 1)[1]
+    if not text:
+        return block + "\n"
+    return text + ("" if text.endswith("\n") else "\n") + "\n" + block + "\n"
+
+
+def drop_block(text: str) -> str:
+    if BEGIN in text and END in text.split(BEGIN, 1)[1]:
+        pre, rest = text.split(BEGIN, 1)
+        post = rest.split(END, 1)[1]
+        if pre.endswith("\n\n") and post.startswith("\n"):
+            pre, post = pre[:-1], post[1:]  # 加進去時多放的那個空行一起拿掉
+        return pre + post
+    return text
+
+
+def project_files(cfg: adf_config.Config, dry: bool = False) -> list[str]:
+    """設定檔以外、設定指令會產生或更新的檔(可以重跑,結果一樣)。"""
+    done = []
+    p = cfg.abs("CLAUDE.md")
+    old = read(p) if os.path.exists(p) else ""
+    new = put_block(old, claude_block(cfg))
+    if new != old:
+        done.append("CLAUDE.md(只動 agent-dev-flow 標記之間那一段)" if old else "CLAUDE.md(新建,只有規則區塊)")
+        if not dry:
+            write(p, new)
+    specs = cfg.abs(cfg.get("docs.specs"))
+    tpl = read(os.path.join(TEMPLATES, "spec.md"))
+    t1, t2 = os.path.join(specs, "TEMPLATE.md"), os.path.join(specs, "TEMPLATE.agent-dev-flow.md")
+    if not os.path.exists(t1):
+        done.append(os.path.relpath(t1, cfg.project))
+        if not dry:
+            write(t1, tpl)
+    elif read(t1) != tpl and not os.path.exists(t2):
+        done.append(os.path.relpath(t2, cfg.project) + "(原本已有 TEMPLATE.md,沒有動它)")
+        if not dry:
+            write(t2, tpl)
+    for rel, src in (("docs/flow-feedback.md", "flow-feedback.md"), (os.path.join(cfg.get("notes.memory_dir"), "INDEX.md"), "notes-index.md")):
+        if not os.path.exists(cfg.abs(rel)):
+            done.append(rel)
+            if not dry:
+                write(cfg.abs(rel), read(os.path.join(TEMPLATES, src)))
+    gi = cfg.abs(".gitignore")
+    lines = read(gi).splitlines() if os.path.exists(gi) else []
+    want = [adf_config.STATE_REL + "/"]
+    inbox = cfg.get("notes.inbox").strip("/")
+    if adf_config.rel_to(cfg.abs(inbox), cfg.project) is not None and adf_config.rel_to(cfg.abs(inbox), cfg.state_dir) is None:
+        want.append(inbox + "/")
+    add = [w for w in want if w not in lines and w.rstrip("/") not in lines]
+    if add:
+        done.append(".gitignore 加:" + "、".join(add))
+        if not dry:
+            write(gi, "\n".join(lines + add) + "\n")
+    return done
+
+
+ALLOW_FIXED = (
+    ("Bash(adf:*)", "把關程式:跑測試留結果檔、gate、doctor、設定"),
+    ("Bash(git status:*)", "看工作區乾不乾淨"),
+    ("Bash(git diff:*)", "主對話看改動、驗收員對照規格前後"),
+    ("Bash(git log:*)", "看 commit 範圍"),
+    ("Bash(git show:*)", "看某個 commit 的內容"),
+    ("Bash(git rev-parse:*)", "審查與驗收報告要寫它看的是哪個 commit"),
+    ("Bash(git add:*)", "把規格、程式、報告加進 commit(整包加會被 H1 擋)"),
+    ("Bash(git commit:*)", "流程每一步都留一個 commit"),
+    ("Bash(git worktree:*)", "重級的「故意弄壞」要在專案外開一份複本"),
+    ("Edit(./**)", "在專案裡改檔(主對話改產品程式仍會被 H4 擋)"),
+    ("Write(./**)", "在專案裡寫規格、報告、測試"),
+)
+
+
+ALLOW_UI = (
+    ("Bash(curl:*)", "審查員與驗收員打本機的伺服器(看 API 回什麼)"),
+)
+WHY_CMD = {"serve": "啟動本機伺服器(審查與驗收要實際操作)", "browser": "瀏覽器自動化工具(審查與驗收實際操作畫面)"}
+
+
+def allow_rules(commands: dict, has_ui: bool = False) -> list[tuple[str, str]]:
+    """建議的允許規則與每條的理由。README、設定指令印的都從這裡來。"""
+    rules = list(ALLOW_FIXED)
+    if has_ui or (commands or {}).get("serve"):
+        rules += list(ALLOW_UI)
+    for name, v in (commands or {}).items():
+        first = v.strip().split()[0] if isinstance(v, str) and v.strip() else ""
+        if first and name != "deploy" and f"Bash({first}:*)" not in [r for r, _ in rules]:
+            rules.append((f"Bash({first}:*)", WHY_CMD.get(name, f"設定檔 commands.{name} 的指令")))
+    return rules
+
+
+def print_rules(commands: dict, has_ui: bool = False) -> None:
+    rules = allow_rules(commands, has_ui)
+    print(json.dumps({"permissions": {"allow": [r for r, _ in rules]}}, ensure_ascii=False))
+    for r, why in rules:
+        print(f"  {r}:{why}")
+    if (has_ui or (commands or {}).get("serve")) and not (commands or {}).get("e2e"):
+        print("  注意:" + REAL_RUN_HINT)
+    missing = [k for k in ("serve", "browser") if has_ui and not (commands or {}).get(k)]
+    if missing:
+        print("  注意:這個專案有畫面,但設定檔 commands 沒有 " + "、".join(missing) + "。審查員與驗收員要啟動伺服器、開瀏覽器時會被權限拒絕,"
+              "多跑一輪。請人在設定檔 commands 補上(serve = 啟動本機伺服器的整行指令;browser = 瀏覽器自動化工具的指令,例 npx playwright),再跑一次 adf setup --rules。")
+
+
+def cmd_setup(cfg: adf_config.Config, a: argparse.Namespace) -> int:
+    project = cfg.project
+    if a.detect:
+        print(json.dumps(detect(project), ensure_ascii=False, indent=1))
+        return 0
+    if a.rules:
+        det = detect(project) if cfg.status != "ok" else None
+        print_rules(cfg.get("commands") if det is None else det["commands"], bool(cfg.get("has_ui") if det is None else det["has_ui"]))
+        return 0
+    if not adf_config.is_git_repo(project) or not adf_config.head(project):
+        print("驗收與把關要靠 commit,請先 git init 並做第一個 commit。沒有產生任何檔。")
+        return 1
+    if a.apply:
+        if cfg.status != "missing":
+            print(f"設定檔 {adf_config.CONFIG_REL} 已經存在,--apply 不會蓋掉它。\n要補上新版多出來的欄位:先看 adf setup --merge --dry-run,"
+                  f"再請人在 Claude Code 以外的終端機執行:\n  {human(cfg, 'setup', '--merge')}\n只要更新規則區塊與範本:adf setup --refresh")
+            return 1
+        try:
+            answers = json.loads(read(a.apply))
+            assert isinstance(answers, dict)
+        except (OSError, ValueError, AssertionError):
+            sys.exit(f"答案檔 {a.apply} 不是合法的 JSON 物件")
+        data = build_config(answers, detect(project))
+        err = adf_config.Config._validate(data)
+        if err:
+            sys.exit("答案檔的內容不對:" + err)
+        if a.dry_run:
+            print(f"(--dry-run,沒有寫檔)會建立 {adf_config.CONFIG_REL},內容:")
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            print("另外會建立或更新:CLAUDE.md 的規則區塊、文件目錄與規格範本、.gitignore 的 .adf/ 那一行。答案檔沒有刪。")
+            return 0
+        write(cfg.path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        cfg = adf_config.Config(project)
+        print(f"已建立 {adf_config.CONFIG_REL}")
+        for d in project_files(cfg):
+            print("已建立 / 更新:" + d)
+        try:  # 答案檔放在 .adf/ 裡的,用完就刪
+            if adf_config.rel_to(os.path.abspath(a.apply), cfg.state_dir) is not None:
+                os.remove(a.apply)
+        except OSError:
+            pass
+        if cfg.get("notes.enabled") is True:
+            print(f"長期筆記:開(每次對話壓縮或結束會另外呼叫一次模型,送出人與主對話的對話文字與已有筆記的標題;{NOTES_OFF})")
+        else:
+            print("長期筆記:關(要開:由人把設定檔的 notes.enabled 改成 true)")
+        print("\n子 agent 沿用這個對話的權限設定。建議由人把這些允許規則加進專案的 .claude/settings.json(外掛不會自己改這個檔):")
+        print_rules(cfg.get("commands"), bool(cfg.get("has_ui")))
+        print("\n下一步:commit 這些檔(會 commit 在目前的分支;想分開請先自己開分支),然後重開對話(新的對話才會照設定跑)。")
+        return 0
+    need_config(cfg)
+    if a.refresh:
+        done = project_files(cfg)
+        print("\n".join("已建立 / 更新:" + d for d in done) if done else "規則區塊、範本、.gitignore 都已經是最新的,沒有東西要改。")
+        return 0
+    if a.merge:
+        det = detect(project)
+        sugg = build_config({}, det)
+        sugg.pop("models", None)
+        sugg.pop("notes", None)
+        add = {k: v for k, v in sugg.items() if k not in cfg.raw and v not in ([], {}, "", None)}
+        if cfg.raw.get("version") != 1:
+            add["version"] = 1
+        if not add:
+            print("設定檔沒有缺的欄位。")
+        else:
+            print("會補上這些欄位(現有的值都不動):\n" + json.dumps(add, ensure_ascii=False, indent=1))
+        if a.dry_run:
+            print("(--dry-run,沒有寫檔)")
+            return 0
+        if add:
+            new = dict(cfg.raw)
+            new.update(add)
+            write(cfg.path, json.dumps(new, ensure_ascii=False, indent=2) + "\n")
+            print(f"已更新 {adf_config.CONFIG_REL}")
+        for d in project_files(adf_config.Config(project)):
+            print("已建立 / 更新:" + d)
+        return 0
+    if a.remove:
+        todo = []
+        p = cfg.abs("CLAUDE.md")
+        if os.path.exists(p) and BEGIN in read(p):
+            todo.append("CLAUDE.md 裡 agent-dev-flow 標記之間那一段")
+        todo.append(adf_config.CONFIG_REL)
+        gi = cfg.abs(".gitignore")
+        if os.path.exists(gi) and adf_config.STATE_REL + "/" in read(gi).splitlines():
+            todo.append(".gitignore 的 .adf/ 那一行")
+        if os.path.isdir(cfg.state_dir):
+            todo.append(".adf/(結果檔與紀錄)")
+        print("會刪掉:\n  " + "\n  ".join(todo) + "\n不會刪:規格、驗收表、審查報告、長期筆記、docs/flow-feedback.md(是專案的成果)。")
+        if a.dry_run:
+            print("(--dry-run,沒有刪)")
+            return 0
+        if os.path.exists(p):
+            new = drop_block(read(p))
+            if new.strip():
+                write(p, new)
+            else:
+                os.remove(p)
+        os.remove(cfg.path)
+        if os.path.exists(gi):
+            lines = [l for l in read(gi).splitlines() if l != adf_config.STATE_REL + "/"]
+            if lines:
+                write(gi, "\n".join(lines) + "\n")
+            else:
+                os.remove(gi)
+        shutil.rmtree(cfg.state_dir, ignore_errors=True)
+        print("已移除。還留著的:規格、驗收表、審查報告、長期筆記、docs/flow-feedback.md、docs/specs/TEMPLATE.md,"
+              "以及 .claude/settings.json(安裝外掛時 Claude Code 建的,裡面有啟用外掛的那一行與你加的允許規則)。\n"
+              "解除安裝外掛(裝在專案範圍時):claude plugin uninstall agent-dev-flow@agent-dev-flow --scope project")
+        return 0
+    sys.exit("用法:adf setup --detect | --rules | --apply <答案檔> [--dry-run] | --refresh | --merge [--dry-run] | --remove [--dry-run]")
+
+
+# ---------------------------------------------------------------- notes
+
+def cmd_notes(cfg: adf_config.Config, a: argparse.Namespace) -> int:
+    need_config(cfg)
+    inbox = cfg.abs(cfg.get("notes.inbox"))
+    files = sorted(f for f in os.listdir(inbox) if f.endswith(".md")) if os.path.isdir(inbox) else []
+    if a.clear:
+        for f in files:
+            os.remove(os.path.join(inbox, f))
+        print(f"已清掉待整理區的 {len(files)} 個候選檔({cfg.get('notes.inbox')})。正式筆記沒有動。")
+        return 0
+    n = 0
+    for f in files:
+        titles = re.findall(r"(?m)^## (.+)$", read(os.path.join(inbox, f)))
+        n += len(titles)
+        print(os.path.join(cfg.get("notes.inbox"), f) + ":" + "、".join(titles))
+    print(f"待整理筆記 {n} 則。整理用 /agent-dev-flow:save-notes;整理完用 adf notes --clear 清掉。")
+    return 0
+
+
+# ---------------------------------------------------------------- 主程式
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="adf", description="agent-dev-flow 的把關程式", add_help=True)
+    sub = ap.add_subparsers(dest="cmdname")
+    sub.add_parser("doctor")
+    r = sub.add_parser("run")
+    r.add_argument("target", nargs="?")
+    r.add_argument("--cmd")
+    r.add_argument("--name")
+    r.add_argument("extra", nargs=argparse.REMAINDER)
+    g = sub.add_parser("gate")
+    g.add_argument("spec", nargs="?")
+    g.add_argument("--base")
+    g.add_argument("--no-spec", dest="no_spec")
+    d = sub.add_parser("deploy")
+    d.add_argument("--dry-run", action="store_true")
+    o = sub.add_parser("override")
+    o.add_argument("reason", nargs="*")
+    s = sub.add_parser("second-opinion")
+    for x in ("spec", "round", "shots", "changes"):
+        s.add_argument(x)
+    s.add_argument("--dry-run", action="store_true")
+    nt = sub.add_parser("notes")
+    nt.add_argument("--clear", action="store_true")
+    cf = sub.add_parser("confirm")
+    cf.add_argument("spec")
+    cf.add_argument("--who")
+    cf.add_argument("--quote")
+    cf.add_argument("--where")
+    cf.add_argument("--diff", action="store_true")
+    sp = sub.add_parser("stamp")
+    sp.add_argument("spec")
+    st = sub.add_parser("setup")
+    st.add_argument("--detect", action="store_true")
+    st.add_argument("--rules", action="store_true")
+    st.add_argument("--apply")
+    st.add_argument("--refresh", action="store_true")
+    st.add_argument("--merge", action="store_true")
+    st.add_argument("--remove", action="store_true")
+    st.add_argument("--dry-run", action="store_true")
+    a = parse_run(argv[1:]) if argv[:1] == ["run"] and not {"-h", "--help"} & set(argv[1:2]) else ap.parse_args(argv)
+    if not a.cmdname:
+        print(__doc__.strip())
+        return 2
+    cfg = adf_config.load()
+    return {"doctor": cmd_doctor, "run": cmd_run, "gate": cmd_gate, "deploy": cmd_deploy, "override": cmd_override,
+            "second-opinion": cmd_second, "setup": cmd_setup, "notes": cmd_notes, "confirm": cmd_confirm, "stamp": cmd_stamp}[a.cmdname](cfg, a)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

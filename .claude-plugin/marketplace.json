@@ -1,0 +1,16 @@
+{
+  "name": "agent-dev-flow",
+  "owner": {
+    "name": "tony21177"
+  },
+  "plugins": [
+    {
+      "name": "agent-dev-flow",
+      "source": "./",
+      "description": "多 agent 開發流程:規格編號、獨立驗收、操作審查、出題、交付前把關。"
+    }
+  ],
+  "metadata": {
+    "description": "agent-dev-flow:多 agent 開發流程外掛"
+  }
+}
