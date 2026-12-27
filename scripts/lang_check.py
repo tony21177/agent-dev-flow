@@ -66,6 +66,8 @@ def assistant_text(path: str) -> list[str]:
     for e in entries[start:]:
         if e.get("type") != "assistant" or e.get("isSidechain"):
             continue
+        if e.get("isApiErrorMessage") is True:  # Claude Code 自己印的錯誤(登入過期、額度用完),不是回覆
+            continue
         for b in (e.get("message") or {}).get("content") or []:
             if isinstance(b, dict) and b.get("type") == "text":
                 parts.append(b.get("text") or "")

@@ -128,6 +128,20 @@ class Lang(unittest.TestCase):
         ]) + "\n")
         self.assertEqual(hook("lang_check.py", {"transcript_path": t}, p)[1], "")
 
+    def test_claude_code_error_lines_are_not_replies(self):
+        """登入過期、額度用完時 Claude Code 自己印的英文不是回覆,不能算在主對話頭上;主對話自己的英文照擋。"""
+        p = mkproj(FULL)
+
+        def say(text, **kw):
+            return json.dumps({**json.loads(msg("assistant", [{"type": "text", "text": text}])), **kw}, ensure_ascii=False)
+        zh = say("登入恢復了,接著把剩下的測試跑完,全部通過後再回報。")
+        err = say("Login reached its time limit · Please run /login", isApiErrorMessage=True, error="authentication_failed")
+        eng = "Now pushing the changes."
+        for lines, blocked in [([err, zh], False), ([err, say(eng), zh], True), ([say(eng, isApiErrorMessage=False), zh], True)]:
+            t = write(p, "t3.jsonl", "\n".join([msg("user", "開始"), *lines]) + "\n")
+            out = hook("lang_check.py", {"transcript_path": t}, p)[1]
+            self.assertEqual("Now pushing" in out if blocked else out, True if blocked else "")
+
 
 def adf_cli(p, *args):
     r = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "adf"), *args], cwd=p, capture_output=True, text=True,

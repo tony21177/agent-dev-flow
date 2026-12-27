@@ -1,5 +1,10 @@
 # 變更紀錄
 
+## 0.1.2(2026-12-27)
+
+- H10(回覆用設定的語言)不再把 Claude Code 自己印的英文錯誤算成主對話的回覆。之前遇到登入過期或額度用完,那句英文會留在同一輪的紀錄裡,之後每次回報都被要求重寫一次,直到使用者再說話為止。主對話自己寫的英文照擋。
+- 設定檔不用改。更新方式跟 0.1.1 一樣:`claude plugin marketplace update agent-dev-flow`,再 `claude plugin update agent-dev-flow@agent-dev-flow --scope project`,然後重開對話。
+
 ## 只改說明(2026-12-25)
 
 - README 開頭加「為什麼要用」:跟直接下 prompt 開發差在哪、解決哪些問題、代價、什麼時候不值得用。程式沒有變,版號不變(0.1.1)。
