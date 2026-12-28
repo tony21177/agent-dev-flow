@@ -81,6 +81,16 @@ class StopCheck(unittest.TestCase):
         self.assertEqual(self.stop(p), (0, 1, "", ""))
         self.assertIn("H12\tmain\tStop", read(p, ".adf/hook.log"))
 
+    def test_same_break_after_repair_blocks_again(self):
+        p = self.proj()
+        self.stop(p)
+        write(p, "src/a.py", "BAD")
+        self.assertEqual([self.stop(p)[0] for _ in range(4)], [2, 2, 2, 0])
+        write(p, "src/a.py", "1\n")  # 改回上次通過的內容
+        self.assertEqual(self.stop(p), (0, 0, "", ""))
+        write(p, "src/a.py", "BAD")
+        self.assertEqual(self.stop(p)[0], 2)
+
     def test_pass_resets_count(self):
         p = self.proj()
         for _ in range(2):

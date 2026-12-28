@@ -129,6 +129,8 @@ def check(cfg: adf_config.Config, state: str, sid: str, names: list[str], comman
     now = fingerprint(cfg, [f"{n}={commands.get(n)}" for n in names])
     last = load(last_f)
     if last.get("passed") == now:
+        if "released" in last:  # 改回通過的內容了:忘掉之前的放行,同樣的錯再出現要重新擋
+            save(last_f, {"passed": now})
         return 0
     if last.get("released") == now:
         warn("[H12] 提醒:目前的程式碼還沒通過收工檢查(之前連續失敗已放行)。")
