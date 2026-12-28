@@ -3,6 +3,7 @@
 
 從 stdin 讀 Claude Code 給 hook 的 JSON(tool_name、tool_input、cwd;子 agent 另有 agent_id、agent_type)。
 要擋:stderr 印「[H<n>] 原因;該怎麼做」、exit 2(stderr 會回給模型)。不擋:exit 0。
+要人按同意(只有 adf deploy):exit 0、stdout 印 permissionDecision「ask」;沒有人可以按的執行方式等於不執行。
 
   H1 金鑰檔不進 git、不整包加        H2 子 agent 禁區                 H3 唯讀角色不改專案
   H4 主對話不改產品程式              H5 部署只走 adf deploy、自訂擋下   H6 派工的模型照設定
@@ -51,6 +52,10 @@ ROLE_DIR_KEY = {"examiner": "docs.specs", "reviewer": "docs.reviews", "acceptanc
 ROLE_ZH = {"implementer": "實作", "examiner": "出題", "reviewer": "操作審查", "acceptance": "驗收", "researcher": "調研"}
 
 
+class Ask(Exception):
+    """不擋,但要人在 Claude Code 按同意(H5:adf deploy)。"""
+
+
 def role_of(agent_type: str) -> str:
     """hook 事件的 agent_type 是「外掛名:agent 名」;去掉前綴後是不是外掛的角色。"""
     name = str(agent_type or "").split(":")[-1].strip()
@@ -67,6 +72,7 @@ class Ctx:
         self.on = {h: v[0] for h, v in cfg.hooks().items()}
         self.config_path = cfg.path
         self.off_path = os.path.join(cfg.project, adf_config.OFF_REL)
+        self.ask = ""  # 有要人按同意的事;整道指令看完、沒有該擋的才問
 
     def human_cmd(self, *args: str) -> str:
         adf = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "adf")
@@ -305,6 +311,9 @@ def check_bash(ctx: Ctx, command: str, scope: Scope | None = None) -> None:
             if not ctx.is_sub and ((deploy_pat and cmd_matches(c, deploy_pat)) or is_run_deploy
                                    or (sc.in_run and asub and asub[:1] == ["deploy"])):
                 raise Block("H5", USE_DEPLOY)
+            if not ctx.is_sub and deploy_pat and asub and asub[:1] == ["deploy"] and "--dry-run" not in asub:
+                ctx.ask = (f"[H5] 正式部署:要{'、'.join(cfg.deploy_approvers())}本人按同意。"
+                           "這一版沒有先問過就按拒絕")
             for b in cfg.get("blocked_commands") or []:
                 who = b.get("who", "all")
                 if (who == "all" or (who == "sub") == ctx.is_sub) and cmd_matches(c, pattern_tokens(b["match"])):
@@ -517,6 +526,8 @@ def check(cfg: adf_config.Config, data: dict) -> None:
         check_agent(ctx, ti)
     if ctx.on["H9"] and tool in (cfg.get("outbound_tools") or []):
         check_outbound(ctx, ti)
+    if ctx.ask:
+        raise Ask(ctx.ask)
 
 
 def log_line(cfg: adf_config.Config | None, code: str, who: str, tool: str) -> None:
@@ -551,6 +562,11 @@ def main() -> int:
         log_line(cfg, b.code, who, str((data or {}).get("tool_name") or "-"))
         sys.stderr.write(f"[{b.code}] {b.msg}\n")
         return 2
+    except Ask as a:
+        log_line(cfg, "H5 詢問", "main", str((data or {}).get("tool_name") or "-"))
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                                 "permissionDecisionReason": str(a)}}, ensure_ascii=False))
+        return 0
     except Exception as e:  # 自己出錯一律放行
         log_line(cfg, "內部錯誤", "guard:" + type(e).__name__, str(data.get("tool_name") or "-") if isinstance(data, dict) else "-")
         return 0

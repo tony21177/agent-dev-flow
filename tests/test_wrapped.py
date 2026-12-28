@@ -9,7 +9,7 @@ import re
 import shlex
 import unittest
 
-from helpers import ADF, FULL, ROOT, adf, bash, commit, mkproj, write
+from helpers import ADF, FULL, ROOT, adf, bash, commit, hook, mkproj, write
 
 import adf_config
 import guard
@@ -114,6 +114,8 @@ def run_guard(project, command, who, cwd=None):
         guard.check(cfg, data)
     except guard.Block as b:
         return b.code
+    except guard.Ask:
+        return "ask"
     return None
 
 
@@ -339,7 +341,7 @@ class Legit(unittest.TestCase):
                   "sed -n 1,5p src/a.py", "sed s/a/b/ src/a.py", "perl -ne 'print if /a/' src/a.py", "dd if=src/a.py of=/tmp/a.bin",
                   "ln -s /tmp/x docs/link", "touch docs/a.md", "truncate -s 0 /tmp/x.log", "find src -name '*.py'",
                   "cd /tmp/copy && git apply /tmp/x.patch && git stash pop", "git push", "git tag v1", "patch --dry-run -p1",
-                  "adf confirm docs/specs/a.md --who 負責人 --quote 可以", "adf confirm docs/specs/a.md --diff", "adf deploy",
+                  "adf confirm docs/specs/a.md --who 負責人 --quote 可以", "adf confirm docs/specs/a.md --diff",
                   "adf deploy --dry-run", "npm run build", "make test"]:
             self.ok(c, MAIN)
 
@@ -363,6 +365,35 @@ class Legit(unittest.TestCase):
         p = mkproj(dict(FULL, hooks={"H4": False}))
         self.assertIsNone(run_guard(p, "adf run --cmd 'sed -i s/a/b/ src/a.py'", MAIN))
         self.assertEqual(run_guard(p, "adf run --cmd 'git add -A'", MAIN), "H1")
+
+
+class DeployAsksAHuman(unittest.TestCase):
+    """主對話跑 adf deploy:不擋,但要人本人按同意(H5)。"""
+
+    def test_asks_however_it_is_wrapped(self):
+        p = mkproj()
+        for c in ["adf deploy", "adf deploy 2>&1 | tail -5", "sh -c 'adf deploy'", "eval 'adf deploy'", "git status; adf deploy",
+                  "python3 /x/bin/adf deploy"]:
+            self.assertEqual(run_guard(p, c, MAIN), "ask", c)
+
+    def test_does_not_ask(self):
+        p = mkproj()
+        for c in ["adf deploy --dry-run", "echo 'adf deploy'", "grep -rn 'adf deploy' docs", "adf gate docs/specs/a.md"]:
+            self.assertIsNone(run_guard(p, c, MAIN), c)
+        self.assertIsNone(run_guard(mkproj(dict(FULL, hooks={"H5": False})), "adf deploy", MAIN))
+        self.assertIsNone(run_guard(mkproj(dict(FULL, commands={"test": "true"})), "adf deploy", MAIN))
+
+    def test_block_beats_ask(self):
+        p = mkproj()
+        self.assertEqual(run_guard(p, "adf deploy && git add -A", MAIN), "H1")
+        self.assertEqual(run_guard(p, "adf deploy", "agent-dev-flow:implementer"), "H2")
+
+    def test_real_hook_output(self):
+        p = mkproj(dict(FULL, deploy_approvers=["王小明"]))
+        rc, out, err = hook("guard.py", {"tool_name": "Bash", "tool_input": {"command": "adf deploy"}}, p)
+        o = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual((rc, err, o["hookEventName"], o["permissionDecision"]), (0, "", "PreToolUse", "ask"))
+        self.assertIn("王小明", o["permissionDecisionReason"])
 
 
 class ThroughTheRealHook(unittest.TestCase):

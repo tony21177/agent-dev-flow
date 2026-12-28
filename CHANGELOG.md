@@ -1,5 +1,11 @@
 # 變更紀錄
 
+## 0.1.3(2026-12-28)
+
+- H5:主對話跑 `adf deploy` 時,Claude Code 會跳出來要人本人按同意。之前「部署要當次同意」只寫在說明裡,gate 過了 agent 就能自己部署。就算權限規則有 `Bash(adf:*)`、或用跳過權限詢問的模式,照樣會問。
+- 行為有變:用 `claude -p` 這種沒有人可以按的方式跑 `adf deploy`,現在等於不執行;人在終端機直接下不受影響。不要這一步的話,把設定檔 `hooks` 的 `H5` 設成 `false`(部署只走 `adf deploy` 那條也會一起關)。
+- 設定檔不用改。更新方式:`claude plugin marketplace update agent-dev-flow`,再 `claude plugin update agent-dev-flow@agent-dev-flow --scope project`,然後重開對話。
+
 ## 0.1.2(2026-12-27)
 
 - H10(回覆用設定的語言)不再把 Claude Code 自己印的英文錯誤算成主對話的回覆。之前遇到登入過期或額度用完,那句英文會留在同一輪的紀錄裡,之後每次回報都被要求重寫一次,直到使用者再說話為止。主對話自己寫的英文照擋。
