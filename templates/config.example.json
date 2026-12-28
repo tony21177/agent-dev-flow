@@ -13,6 +13,7 @@
     "deploy": "npm run deploy"
   },
   "gate": {"required": ["test", "typecheck"]},
+  "stop_check": {"run": ["test", "typecheck"], "paths": [], "timeout": 240},
   "has_ui": true,
   "ui": {"base_url": "http://localhost:3000", "users": "第一次用、用手機、沒有耐心讀說明的一般人", "viewports": [390, 320]},
   "second_opinion": {"enabled": false, "command": ""},

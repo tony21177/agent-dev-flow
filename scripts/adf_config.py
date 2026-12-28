@@ -38,6 +38,7 @@ DEFAULTS: dict = {
     "heavy_paths": [],
     "commands": {},
     "gate": {"required": []},
+    "stop_check": {"run": [], "paths": [], "timeout": 240},
     "has_ui": False,
     "ui": {"base_url": "", "users": "", "viewports": [390, 320]},
     "second_opinion": {"enabled": False, "command": ""},
@@ -55,7 +56,7 @@ DEFAULTS: dict = {
 _TYPES = {
     "version": "int", "language": "str", "approvers": "[str]", "deploy_approvers": "[str]",
     "product_paths": "[str]", "ui_paths": "[str]", "heavy_paths": "[str]", "commands": "{str:str}",
-    "gate.required": "[str]", "has_ui": "bool", "ui.base_url": "str", "ui.users": "str", "ui.viewports": "[int]",
+    "gate.required": "[str]", "stop_check.run": "[str]", "stop_check.paths": "[str]", "stop_check.timeout": "int", "has_ui": "bool", "ui.base_url": "str", "ui.users": "str", "ui.viewports": "[int]",
     "second_opinion.enabled": "bool", "second_opinion.command": "str",
     "protected.no_read": "[str]", "protected.no_commit": "[str]", "protected.data": "str",
     "protected.subagent_no_edit": "[str]", "outbound_tools": "[str]", "models": "{str:str}",
@@ -63,7 +64,7 @@ _TYPES = {
     "hooks": "{str:bool}", "notes.enabled": "bool", "notes.memory_dir": "str", "notes.inbox": "str",
     "notes.model": "str",
 }
-_GROUPS = ("gate", "ui", "second_opinion", "protected", "docs", "notes")
+_GROUPS = ("gate", "stop_check", "ui", "second_opinion", "protected", "docs", "notes")
 
 HOOK_NAMES = {
     "H1": "金鑰檔不進 git、不整包加",
@@ -77,7 +78,9 @@ HOOK_NAMES = {
     "H9": "對外訊息不含金鑰",
     "H10": "回覆用設定的語言",
     "H11": "開關、設定檔、人工放行只能由人動",
+    "H12": "檢查沒過不准收工",
 }
+OPTIONAL_HOOKS = ("H12",)  # 選用:沒開是正常的,開場不提醒,只在 doctor 列
 NO_CONFIG_HOOKS = ("H1", "H2", "H3", "H8", "H11")  # 設定檔壞掉時仍照預設值運作的
 
 
@@ -251,6 +254,8 @@ class Config:
             return False, "缺 outbound_tools"
         if h == "H10" and not self.language_is_cjk():
             return False, f"語言 {self.get('language')} 不是中日韓語系,這條檢查只認得中日韓文字"
+        if h == "H12" and not self.has("stop_check.run"):
+            return False, "選用,要開就在 stop_check.run 列指令名"
         return True, ""
 
     def hook_on(self, h: str) -> bool:

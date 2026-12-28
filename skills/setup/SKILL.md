@@ -46,7 +46,7 @@ description: 第一次在專案裡設定 agent-dev-flow(產生設定檔、CLAUDE
    ```
    使用者第 5 題回答要關就寫 `"notes": {"enabled": false}`;回答開或沒回答就寫 `"notes": {"enabled": true}`(沒回答也是開)。使用者沒指定模型就不要寫 `models`:設定指令會寫入預設(implementer opus、acceptance opus、researcher fable、examiner 與 reviewer 是 `inherit`,也就是跟主對話相同)。不要把金鑰寫進去。
 4. 跑 `adf setup --apply .adf/setup-answers.json`。它會建立設定檔、`CLAUDE.md` 的規則區塊(只動標記之間那一段)、規格範本、`docs/flow-feedback.md`、長期筆記索引、`.gitignore` 的 `.adf/`。把它印的內容原樣轉給使用者,包含「長期筆記:開(關閉方法…)」那一行與「建議的允許規則」那一段(那是請人自己決定要不要加進專案設定,你不要去改任何 settings 檔)。
-5. 跑 `adf doctor`,把「沒在擋的檢查」與「沒有保護的層」講給使用者聽。
+5. 跑 `adf doctor`,把「沒在擋的檢查」與「沒有保護的層」講給使用者聽。測試跑得快(兩分鐘內)的專案,順帶講一句:可以開收工檢查 H12(檢查沒過就不准收工),由他自己在設定檔加 `"stop_check": {"run": ["test"]}`;不要替他決定。
 6. 請使用者 commit 這些檔(或他同意後你用 `git add <路徑>` 列出路徑 commit),然後**重開對話**(新的對話才會照設定跑)。commit 會在目前的分支上;不要自己開分支,使用者想分開就請他先自己開。安裝外掛時 Claude Code 建的 `.claude/settings.json`(啟用外掛的那一行)也建議一起 commit,這樣別人拉下專案就有同一套流程。
 
 ## 已經設定過

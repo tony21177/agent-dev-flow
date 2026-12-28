@@ -8,7 +8,7 @@
   H1 金鑰檔不進 git、不整包加        H2 子 agent 禁區                 H3 唯讀角色不改專案
   H4 主對話不改產品程式              H5 部署只走 adf deploy、自訂擋下   H6 派工的模型照設定
   H7 新規格要有範本章節              H8 等待迴圈不用 pgrep -f          H9 對外訊息不含金鑰
-  H11 開關、設定檔、人工放行只能由人動   (H10 回覆語言在 lang_check.py,是 Stop hook)
+  H11 開關、設定檔、人工放行只能由人動   (H10 回覆語言在 lang_check.py、H12 收工檢查在 stop_check.py,都是 Stop hook)
 
 安全設計:
   - 自己出錯一律放行:任何例外 → .adf/hook.log 記一行(時間、哪支、例外類別)→ exit 0。

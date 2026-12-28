@@ -8,7 +8,8 @@
       {"matcher": "*", "hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" guard.py"}]}
     ],
     "Stop": [
-      {"hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" lang_check.py"}]}
+      {"hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" lang_check.py"}]},
+      {"hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" stop_check.py", "timeout": 600, "statusMessage": "收工檢查中…"}]}
     ],
     "PreCompact": [
       {"hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" notes_hook.py", "timeout": 150}]}

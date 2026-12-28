@@ -53,7 +53,7 @@ def lines_for(cfg: adf_config.Config) -> list[str]:
     if cfg.off:
         out.append(f"注意:開關檔 {adf_config.OFF_REL} 存在,所有檢查都關著;adf gate 不會放行。要恢復請人刪掉這個檔。")
     else:
-        off = [f"{h}({adf_config.HOOK_NAMES[h]}):{why}" for h, (on, why) in cfg.hooks().items() if not on]
+        off = [f"{h}({adf_config.HOOK_NAMES[h]}):{why}" for h, (on, why) in cfg.hooks().items() if not on and h not in adf_config.OPTIONAL_HOOKS]
         if off:
             out.append("沒在擋的檢查:" + ";".join(off[:6]) + ("…" if len(off) > 6 else "") + "。")
     n = internal_errors(cfg)

@@ -1,5 +1,12 @@
 # 變更紀錄
 
+## 0.1.4(2026-12-28)
+
+- 新增 H12 收工檢查(選用,**預設關**):程式改了、檢查沒過,主對話不准收工。之前只有交付時的 `adf gate` 會重跑測試,在那之前改壞了照樣可以說做完。
+- 要開:由人在設定檔加 `"stop_check": {"run": ["test", "typecheck"]}`,寫的是 `commands` 裡的指令名。沒加的專案行為不變,`adf doctor` 會多列一行 H12。
+- 內容沒變就不跑;連續擋 3 次後第 4 次放行並警告,放行不算通過;子 agent 還在做時先不查。細節在 README 第 8 節「收工檢查」。
+- 更新方式:`claude plugin marketplace update agent-dev-flow`,再 `claude plugin update agent-dev-flow@agent-dev-flow --scope project`,然後重開對話。
+
 ## 0.1.3(2026-12-28)
 
 - H5:主對話跑 `adf deploy` 時,Claude Code 會跳出來要人本人按同意。之前「部署要當次同意」只寫在說明裡,gate 過了 agent 就能自己部署。就算權限規則有 `Bash(adf:*)`、或用跳過權限詢問的模式,照樣會問。

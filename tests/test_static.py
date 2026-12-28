@@ -34,7 +34,7 @@ def all_files():
 class Structure(unittest.TestCase):
     def test_files_exist(self):
         for p in [".claude-plugin/plugin.json", ".claude-plugin/marketplace.json", "hooks/hooks.json", "bin/adf", "README.md",
-                  "scripts/guard.py", "scripts/adf_config.py", "scripts/lang_check.py", "scripts/session_brief.py", "scripts/notes_hook.py",
+                  "scripts/guard.py", "scripts/adf_config.py", "scripts/lang_check.py", "scripts/session_brief.py", "scripts/notes_hook.py", "scripts/stop_check.py",
                   "scripts/run-hook.sh", "skills/setup/SKILL.md", "skills/flow/SKILL.md", "skills/save-notes/SKILL.md",
                   "templates/spec.md", "templates/claude-block.md", "templates/config.example.json", "templates/flow-feedback.md",
                   "templates/second-opinion-prompt.md", "templates/notes-index.md"] + [f"agents/{r}.md" for r in

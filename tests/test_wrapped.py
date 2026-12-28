@@ -283,7 +283,7 @@ class Table(unittest.TestCase):
         with open(os.path.join(ROOT, "scripts", "guard.py"), encoding="utf-8") as f:
             src = f.read()
         codes = set(re.findall(r'Block\(\s*"(H\d+)"', src)) | set(re.findall(r"\bH\d+\b", src.split('"""')[1]))
-        codes.discard("H10")  # Stop hook,在 lang_check.py,不經 guard
+        codes -= {"H10", "H12"}  # Stop hook,在 lang_check.py、stop_check.py,不經 guard
         table = {h for h, _, _ in CASES}
         missing = sorted(codes - table - set(NOT_BASH), key=lambda x: int(x[1:]))
         self.assertEqual(missing, [], "這些 hook 沒有「直接下 vs 包起來」的測試;加進 CASES,或在 NOT_BASH 寫明為什麼不看 Bash 指令")
