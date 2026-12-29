@@ -38,6 +38,30 @@ class H1(Base):
             self.ok(bash(self.p, c))
 
 
+class IntoDir(Base):
+    """cp / mv / install / ln 把東西放「進」一個目錄:動到的是目錄裡同名的那個,不是目錄本身(0.1.6)。"""
+
+    def test_file_into_project_root_passes(self):
+        for c in ["cp /tmp/x/package.json /tmp/x/pnpm-lock.yaml .", "cp /tmp/x/package.json ./", "mv /tmp/x/notes.md .",
+                  "cp -t . /tmp/x/package.json", "install -m 644 /tmp/x/notes.md .", "ln -s /tmp/x/notes.md ."]:
+            self.ok(bash(self.p, c, SUB))
+            self.ok(bash(self.p, c))
+
+    def test_protected_file_into_its_dir_blocked(self):
+        # 0.1.5 以前:先在別處寫好再複製進 .claude/ 不會被擋
+        for c in ["cp /tmp/x/settings.json .claude/", "cp -t .claude /tmp/x/settings.json", "mv /tmp/x/settings.json .claude/",
+                  "install -m 644 /tmp/x/settings.local.json .claude/", "cd .claude && cp /tmp/x/settings.json ."]:
+            self.blocked(bash(self.p, c, SUB), "H2")
+        for c in ["cp /tmp/x/agent-dev-flow.json .claude/", "mv /tmp/x/agent-dev-flow.off .claude/", "cp -r /tmp/x/.claude .",
+                  "mv /tmp/x/.claude .", "cp -t .claude /tmp/x/agent-dev-flow.json"]:
+            self.blocked(bash(self.p, c), "H11")
+            self.blocked(bash(self.p, c, SUB), "H11")
+
+    def test_whole_dir_still_blocked(self):
+        for c in ["mv .claude /tmp/gone", "rm -rf .claude", "mv .claude/agent-dev-flow.json /tmp/x/"]:
+            self.blocked(bash(self.p, c), "H11")
+
+
 class H2(Base):
     def test_sub_blocked(self):
         for c in ["git push", "git -C . push origin main", "git tag v1", "adf deploy", "npm run deploy", "cat .env",

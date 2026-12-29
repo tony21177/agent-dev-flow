@@ -1,5 +1,12 @@
 # 變更紀錄
 
+## 0.1.6(2026-12-29)
+
+- 修正「不能改某些檔」的判斷(H2、H3、H11 共用):`cp`、`mv`、`install`、`ln` 把東西放**進**一個目錄時,以前把整個目錄當成被改的對象。現在算的是目錄裡跟來源同名的那個檔。
+- 補上一個漏洞:先在別處寫好再複製進去(例 `cp /tmp/x/settings.json .claude/`、`cp -t .claude …`、`cp -r /tmp/x/.claude .`)以前不會被擋,子 agent 可以這樣換掉 `.claude/settings.json`,任何 agent 可以這樣換掉外掛的設定檔與開關檔。現在一樣會擋。
+- 少一種誤擋:在專案根目錄 `mv 某檔 .` 以前會被 H11 擋(把根目錄當成整個被搬走),現在放行。
+- 設定檔不用改。更新方式:`claude plugin marketplace update agent-dev-flow`,再 `claude plugin update agent-dev-flow@agent-dev-flow --scope project`,然後重開對話。
+
 ## 0.1.5(2026-12-29)
 
 - 修正 H12 收工檢查:同一個錯連續失敗被放行過之後,就算改回通過的內容、再改壞成一模一樣,也只會警告、不會再擋。現在改回通過的內容就會忘掉之前的放行紀錄。只影響有開 H12 的專案。

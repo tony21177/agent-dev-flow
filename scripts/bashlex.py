@@ -645,6 +645,19 @@ def git_touched(sub: str | None, gargs: list[str], gdir: str) -> list[str]:
 TREE, REMOVE = 1, 2  # 路徑底下的東西也算:1 = 底下的檔被改寫(git checkout .),2 = 整個被刪掉或搬走(rm -rf、mv)
 
 
+def _into(dest: str, srcs: list[str], cur: str) -> list[tuple[str, int]]:
+    """cp / mv / install / ln 的目的地是目錄時,被動到的是「目錄裡跟來源同名的那個東西」,不是目錄本身。
+
+    目的地不是目錄(或看不出來)回 [],由呼叫的地方照原本的算法。來源可能是整個目錄(cp -r),
+    所以放進去的名字一律當成「底下全部被換掉」(REMOVE):`cp -r /tmp/x/.claude .` 要算動到 .claude 底下的檔。
+    """
+    d = resolve(dest, cur)
+    if "$" in dest or not (dest.endswith("/") or dest in (".", "..") or os.path.isdir(d)):
+        return []
+    names = [os.path.basename(a.rstrip("/")) for a in srcs]
+    return [(os.path.normpath(os.path.join(d, n)), REMOVE) for n in names if n and "$" not in n]
+
+
 def touched_paths(c: Cmd, cur: str) -> list[tuple[str, int]]:
     """這道指令會寫、刪、搬的路徑:[(絕對路徑, 0 / TREE / REMOVE)]。
 
@@ -653,7 +666,11 @@ def touched_paths(c: Cmd, cur: str) -> list[tuple[str, int]]:
     """
     out: list[tuple[str, int]] = [(resolve(p, cur), 0) for p in write_targets(c)]
     name, args = c.name, c.args()
-    if name in _ALL_POS:
+    if name == "mv" and len(positionals(args, _ALL_POS["mv"])) > 1:
+        pos = positionals(args, _ALL_POS["mv"])
+        out += [(resolve(p, cur), REMOVE) for p in pos[:-1]]                      # 來源被搬走
+        out += _into(pos[-1], pos[:-1], cur) or [(resolve(pos[-1], cur), REMOVE)]  # 目的地:目錄就只算放進去的名字
+    elif name in _ALL_POS:
         out += [(resolve(p, cur), REMOVE if name in _REMOVERS else 0) for p in positionals(args, _ALL_POS[name])]
     elif name in _DEST_ONLY:
         if name == "install" and any(a in ("-d", "--directory") for a in args):
@@ -661,7 +678,10 @@ def touched_paths(c: Cmd, cur: str) -> list[tuple[str, int]]:
         elif name == "ln" and len(positionals(args, _DEST_ONLY[name])) == 1:
             out.append((resolve(os.path.basename(positionals(args, _DEST_ONLY[name])[0].rstrip("/")), cur), 0))
         else:
-            out += [(resolve(p, cur), 0) for p in _dest(args, _DEST_ONLY[name])]
+            for d in _dest(args, _DEST_ONLY[name]):
+                pos = positionals(args, _DEST_ONLY[name] + ("-t", "--target-directory"))
+                srcs = [a for a in pos if a != d] if any(a in ("-t", "--target-directory") or a.startswith("--target-directory=") for a in args) else pos[:-1]
+                out += _into(d, srcs, cur) or [(resolve(d, cur), 0)]
     elif name == "dd":
         out += [(resolve(a[3:], cur), 0) for a in args if a.startswith("of=") and not a.startswith("of=/dev/")]
     elif name == "perl":
