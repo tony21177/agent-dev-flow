@@ -1,6 +1,6 @@
 {
   "name": "agent-dev-flow",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "多 agent 開發流程:規格編號、獨立驗收、操作審查、出題、交付前把關,用 hook 與程式擋,不只寫規則。",
   "author": {
     "name": "tony21177"

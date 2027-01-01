@@ -203,6 +203,10 @@ def run_command(cfg: adf_config.Config, name: str, command: str, extra: list[str
             return 1, rel
         print(f"預期失敗:指令以 exit {code} 結束,符合預期。")
         return 0, rel
+    if code != 0 and code not in NOT_STARTED and not quiet:
+        triage = os.path.join(adf_config.STATE_REL, "triage", os.path.splitext(os.path.basename(rel))[0] + ".md")
+        print(f"沒過:先讀沒過的那一行判斷式,找出哪個條件不成立,再決定改程式還是改測試;原因寫進 {triage}。"
+              "先寫測試、本來就要失敗的不用寫。")
     return code, rel
 
 

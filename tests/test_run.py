@@ -66,6 +66,21 @@ class RunArgs(unittest.TestCase):
         rel, d = result_of(p, out)
         self.assertTrue(d["command"].endswith(" -v"), d["command"])
 
+    def test_failed_run_reminds_to_find_the_cause_first(self):
+        p = self.proj()
+        code, out = adf(p, "run", "--cmd", "python3", "e2e/x.py", "--name", "abc")
+        self.assertEqual(code, 3, out)
+        rel, _ = result_of(p, out)
+        self.assertIn("先讀沒過的那一行判斷式", out)
+        self.assertIn(".adf/triage/" + os.path.basename(rel)[:-5] + ".md", out)
+
+    def test_no_reminder_when_passed_not_started_or_expected(self):
+        p = self.proj()
+        for args in (("--cmd", "python3", "e2e/ok.py"), ("--cmd", "no-such-command-xyz"),
+                     ("--expect-fail", "--cmd", "python3 e2e/x.py")):
+            with self.subTest(args):
+                self.assertNotIn("判斷式", adf(p, "run", *args)[1])
+
     def test_stdin_is_closed(self):
         p = self.proj()
         r = subprocess.Popen([sys.executable, ADF, "run", "--cmd", "cat"], cwd=p, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

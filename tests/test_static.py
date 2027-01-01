@@ -76,6 +76,22 @@ class Structure(unittest.TestCase):
         for t in ("【實作】", "【出題】", "【操作審查】", "【驗收】", "【調研】", "第 3 次被擋", "修了 2 次還沒過"):
             self.assertIn(t, s)
 
+    def test_cause_first_merge_and_after_deploy_rules(self):
+        flow, acc, block = read("skills/flow/SKILL.md"), read("agents/acceptance.md"), read("templates/claude-block.md")
+        for s in (flow, acc, read("agents/implementer.md")):
+            self.assertIn(".adf/triage/", s)
+        for kind in ("程式", "測試", "環境", "預期中", "還沒找到"):
+            self.assertIn(kind, flow)
+        self.assertIn("## 沒過的原因抽查", acc)
+        self.assertIn("合併", flow)
+        self.assertIn("合併", block)
+        self.assertIn("部署後", flow)
+
+    def test_agents_do_not_print_full_command_lines(self):
+        for r in ("implementer", "reviewer", "acceptance", "researcher"):
+            self.assertIn("ps -eo pid,etime,comm", read("agents", r + ".md"), r)
+        self.assertIn("ps -eo pid,etime,comm", read("skills/flow/SKILL.md"))
+
     def test_no_private_words(self):
         words = []
         f = os.environ.get("ADF_FORBIDDEN_FILE")
